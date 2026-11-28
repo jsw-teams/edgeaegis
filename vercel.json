@@ -1,1 +1,6 @@
-{"buildCommand":"npm run build && node tools/hosting-build.mjs vercel","installCommand":"npm install","framework":null}
+{
+  "version": 2,
+  "rewrites": [
+    { "source": "/(.*)", "destination": "/src/adapters/vercel.js" }
+  ]
+}

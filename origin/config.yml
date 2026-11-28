@@ -1,3 +1,0 @@
-routes:
-  - pattern: api.example/*
-    origin: function:app
