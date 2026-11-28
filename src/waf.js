@@ -86,6 +86,11 @@ export function createWafEngine(wafConfig = {}) {
   const queryRules = [];
   const bodyRules = [];
   const uaRules = [];
+  const headerRules = [];
+  const customRules = Array.isArray(wafConfig.customRules) ? wafConfig.customRules : [];
+  const inspectCustomPath = customRules.some((rule) => rule?.target === "path");
+  const inspectCustomQuery = customRules.some((rule) => rule?.target === "query");
+  const inspectCustomBody = customRules.some((rule) => rule?.target === "body");
 
   for (const rule of BUILTIN_RULES) {
     if (ruleSwitches[rule.group] === false) continue;
@@ -95,7 +100,7 @@ export function createWafEngine(wafConfig = {}) {
     if (rule.targets.includes("ua")) uaRules.push(rule);
   }
 
-  for (const custom of wafConfig.customRules || []) {
+  for (const custom of customRules) {
     if (!custom || !custom.id || !(custom.pattern instanceof RegExp)) continue;
     const entry = {
       id: String(custom.id),
@@ -108,6 +113,7 @@ export function createWafEngine(wafConfig = {}) {
     else if (target === "query") queryRules.push(entry);
     else if (target === "body") bodyRules.push(entry);
     else if (target === "ua") uaRules.push(entry);
+    else if (target === "headers") headerRules.push(entry);
   }
 
   return {
@@ -120,7 +126,7 @@ export function createWafEngine(wafConfig = {}) {
       return allowPaths.has(pathname) || (clientIp ? allowIps.has(clientIp) : false);
     },
 
-    inspect({ pathname, search, userAgent, bodyText }) {
+    inspect({ pathname, search, userAgent, bodyText, headers }) {
       if (!enabled) return null;
 
       // 1. User-Agent 检测（极短字符串，直接匹配）
@@ -132,10 +138,19 @@ export function createWafEngine(wafConfig = {}) {
         }
       }
 
-      // 2. Path 检测（Fast Prefilter 短路）
+      // 2. Custom header rules are small, explicit checks over the request headers.
+      if (headers && headerRules.length) {
+        for (let i = 0; i < headerRules.length; i++) {
+          if (headerRules[i].pattern.test(headers)) {
+            return { matched: true, rule: headerRules[i], target: "headers" };
+          }
+        }
+      }
+
+      // 3. Path 检测（Fast Prefilter 短路）
       if (pathname && pathRules.length) {
         const decodedPath = safeDecode(pathname);
-        if (SUSPICIOUS_PATH_RE.test(pathname) || SUSPICIOUS_PATH_RE.test(decodedPath) || wafConfig.customRules?.length) {
+        if (SUSPICIOUS_PATH_RE.test(pathname) || SUSPICIOUS_PATH_RE.test(decodedPath) || inspectCustomPath) {
           for (let i = 0; i < pathRules.length; i++) {
             if (pathRules[i].pattern.test(pathname) || pathRules[i].pattern.test(decodedPath)) {
               return { matched: true, rule: pathRules[i], target: "path" };
@@ -144,10 +159,10 @@ export function createWafEngine(wafConfig = {}) {
         }
       }
 
-      // 3. Query 检测（Fast Prefilter 短路）
+      // 4. Query 检测（Fast Prefilter 短路；自定义查询规则始终执行）
       if (search && search.length > 1 && queryRules.length) {
         const decodedQuery = safeDecode(search);
-        if (SUSPICIOUS_INPUT_RE.test(decodedQuery) || SUSPICIOUS_PATH_RE.test(decodedQuery)) {
+        if (SUSPICIOUS_INPUT_RE.test(decodedQuery) || SUSPICIOUS_PATH_RE.test(decodedQuery) || inspectCustomQuery) {
           for (let i = 0; i < queryRules.length; i++) {
             if (queryRules[i].pattern.test(decodedQuery)) {
               return { matched: true, rule: queryRules[i], target: "query" };
@@ -156,9 +171,9 @@ export function createWafEngine(wafConfig = {}) {
         }
       }
 
-      // 4. Body 检测（仅对文本/JSON/表单且限制长度）
+      // 5. Body 检测（仅对文本/JSON/表单且限制长度）
       if (bodyText && bodyRules.length) {
-        if (SUSPICIOUS_INPUT_RE.test(bodyText)) {
+        if (SUSPICIOUS_INPUT_RE.test(bodyText) || inspectCustomBody) {
           for (let i = 0; i < bodyRules.length; i++) {
             if (bodyRules[i].pattern.test(bodyText)) {
               return { matched: true, rule: bodyRules[i], target: "body" };

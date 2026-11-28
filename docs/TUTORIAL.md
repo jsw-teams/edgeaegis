@@ -74,7 +74,7 @@ waf: {
   customRules: [
     {
       id: "block-admin-path",
-      target: "path", // 可选: "path" | "query" | "body" | "ua"
+      target: "path", // 可选: "path" | "query" | "body" | "ua" | "headers"
       pattern: /^\/wp-admin/i,
       message: "本站非 WordPress，禁止扫描后台"
     }

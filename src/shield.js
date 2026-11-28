@@ -205,7 +205,8 @@ export function createShield(config = {}, runtime = {}) {
           pathname: url.pathname,
           search: url.search,
           userAgent: request.headers.get("user-agent") || "",
-          bodyText
+          bodyText,
+          headers: Array.from(request.headers, ([name, value]) => name + ": " + value).join("\n")
         });
 
         if (hit) {
