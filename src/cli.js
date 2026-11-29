@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * EdgeAegis 零依赖小白极简 CLI
+ * EdgeAegis 配置与构建 CLI
  * 命令：init | dev | start | build [platform] | doctor | bench
  */
 import { readFile, writeFile, mkdir } from "node:fs/promises";
@@ -18,30 +18,43 @@ async function loadUserConfig() {
   return mod.default || mod;
 }
 
-async function loadHtml403() {
-  try {
-    return await readFile(resolve(process.cwd(), "respond/403.html"), "utf8");
-  } catch {
-    return undefined;
+async function loadHtmlErrors() {
+  const pages = {};
+  for (const name of ["403", "404", "5xx"]) {
+    try {
+      pages[name] = await readFile(resolve(process.cwd(), "respond", `${name}.html`), "utf8");
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
   }
+  return pages;
+}
+
+async function createConfiguredShield(config, runtime = {}) {
+  let wafInspector = runtime.wafInspector;
+  if (!wafInspector && config.waf?.engine === "crs") {
+    const { createCrsWafFromFiles } = await import("./crs-node.js");
+    wafInspector = await createCrsWafFromFiles(config.waf.crs || {});
+  }
+  return createShield(config, { ...runtime, ...(wafInspector ? { wafInspector } : {}) });
 }
 
 async function runServer(isDev) {
   const config = await loadUserConfig();
-  const html403 = await loadHtml403();
-  const shield = createShield(config, {
-    html403,
+  const htmlErrors = { ...(await loadHtmlErrors()), ...(config.errorPages || {}) };
+  const shield = await createConfiguredShield(config, {
+    htmlErrors,
     functions: { health: healthFn },
     onEvent: (ev) => {
       const ts = new Date().toISOString();
-      console.log(`[EdgeAegis ${ts}] ${ev.type} ip=${ev.ip} path=${ev.path} rule=${ev.ruleId || ev.reason}`);
+      console.log(`[EdgeAegis ${ts}] ${ev.type} ip=${ev.ip} path=${ev.path} detail=${ev.ruleId || ev.reason || ev.errorName || ""}`);
     }
   });
 
   const port = Number(process.env.PORT || config.listen?.port || 8787);
   const host = process.env.HOST || config.listen?.host || (isDev ? "127.0.0.1" : "0.0.0.0");
   const instance = await startNodeServer(shield, { host, port });
-  console.log(`EdgeAegis v2 (${isDev ? "dev" : "prod"}) 已启动 -> http://${instance.host}:${instance.port}`);
+  console.log(`EdgeAegis (${isDev ? "dev" : "prod"}) 已启动 -> http://${instance.host}:${instance.port}`);
   console.log(`健康检查端点 -> http://${instance.host}:${instance.port}/health`);
 
   const shutdown = async () => {
@@ -54,13 +67,20 @@ async function runServer(isDev) {
 }
 
 async function runBuild(platform = "cloudflare") {
+  const config = await loadUserConfig();
+  if (config.waf?.engine === "crs")
+    throw new Error("The generic build uses the lightweight adapter; use wrangler-crs.jsonc and npm run build:crs:cloudflare for Cloudflare CRS builds");
   const outDir = resolve(process.cwd(), "dist", platform);
   await mkdir(outDir, { recursive: true });
+  const htmlErrors = { ...(await loadHtmlErrors()), ...(config.errorPages || {}) };
+  const { buildErrorPages } = await import("../tools/build-error-pages.mjs");
+  const generatedPages = await buildErrorPages(resolve(outDir, "errors"), htmlErrors);
   const entry = `import config from "../../aegis.config.js";
 import health from "../../functions/health.js";
 import { createShield } from "../../src/shield.js";
 
-const shield = createShield(config, { functions: { health } });
+const htmlErrors = ${JSON.stringify(htmlErrors)};
+const shield = createShield(config, { functions: { health }, htmlErrors });
 
 export default {
   async fetch(request, env, ctx) {
@@ -70,12 +90,12 @@ export default {
 `;
   const outFile = resolve(outDir, "worker.js");
   await writeFile(outFile, entry, "utf8");
-  console.log(`构建完成（零依赖无需打包，耗时 < 10ms）：dist/${platform}/worker.js`);
+  console.log(`构建完成：dist/${platform}/worker.js；静态错误页 ${generatedPages.map(({ page }) => page).join(", ")}`);
 }
 
 async function runBench() {
   const config = await loadUserConfig();
-  const shield = createShield(
+  const shield = await createConfiguredShield(
     { ...config, rateLimit: { enabled: false } },
     { functions: { health: healthFn } }
   );
@@ -99,7 +119,7 @@ async function runBench() {
   const t3 = performance.now();
 
   const memMb = (process.memoryUsage().rss / 1024 / 1024).toFixed(2);
-  console.log("=== EdgeAegis v2 零依赖性能自测 ===");
+  console.log("=== EdgeAegis WAF 本地基准 ===");
   console.log(`正常放行 ${total} 次请求: ${(t1 - t0).toFixed(2)} ms (单次 ${((t1 - t0) / total).toFixed(4)} ms)`);
   console.log(`SQLi 拦截 ${total} 次请求: ${(t3 - t2).toFixed(2)} ms (单次 ${((t3 - t2) / total).toFixed(4)} ms, 拦截率 ${blocked}/${total})`);
   console.log(`当前进程总 RSS 内存占用: ${memMb} MB`);
@@ -137,7 +157,7 @@ switch (command) {
     console.log("当前目录已包含 aegis.config.js，直接修改其中的 routes 即可运行 npm run dev。");
     break;
   default:
-    console.log(`EdgeAegis v2 — 零依赖边缘 WAF 与高并发反向代理
+    console.log(`EdgeAegis — 轻量边缘 WAF 与反向代理
 
 常用命令:
   npm run dev               启动本地开发防护服务 (127.0.0.1:8787)

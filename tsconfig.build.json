@@ -1,0 +1,9 @@
+{
+  "extends": "./tsconfig.json",
+  "include": ["scr/**/*.ts", "scr/adapters/**/*.ts"],
+  "exclude": [
+    "tools",
+    "scr/adapters/*/worker.ts",
+    "scr/adapters/handler.ts"
+  ]
+}

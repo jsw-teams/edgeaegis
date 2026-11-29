@@ -1,59 +1,107 @@
-# EdgeAegis v2 — 零依赖边缘 WAF 与高并发反向代理
+# EdgeAegis
 
-EdgeAegis v2 是针对云平台（Cloudflare Workers、Vercel Edge、Netlify Edge、腾讯云 EdgeOne、阿里云 ESA）及 VPS 重构的**纯原生 ESM、零外部依赖、超低内存与单次 CPU 开销**的轻量级边缘防火墙与反向代理框架。
+EdgeAegis is a small Fetch API firewall and reverse proxy for edge workers and Node.js. Its default WAF stays lightweight; sites that need the full OWASP Core Rule Set can opt into the native SecLang engine.
 
-无需 TypeScript 编译、无需 WASM 加载、无需安装任何 `npm` 依赖包，小白只需修改一个 `aegis.config.js` 文件即可在 3 分钟内上线生产级 Web 安全防护。
+## Requirements
 
-## 重构优化对比（原版 v1 vs 零依赖 v2）
+- Node.js 18.18 or newer for the lightweight Node server and CLI.
+- Node.js 20.19 or newer for the optional SecLang/CRS engine.
+- Node.js 22.12 or newer to build the Cloudflare worker with Wrangler.
 
-| 指标 | 原版 EdgeAegis | 重构版 EdgeAegis v2 | 优化效果 |
-| --- | --- | --- | --- |
-| 运行时依赖 | 6 个 npm 包 + 7 个开发依赖 | **0 个依赖** (`dependencies: {}`) | 彻底跳过 `npm install` |
-| 仓库与代码体积 | ~3.9 MB（含 1MB JSON + 864KB WASM + 1.1MB 录屏） | **< 50 KB 纯 ESM 源码** | 体积缩减 **98%+** |
-| 构建部署步骤 | `npm install` → `tsc` → `esbuild` 打包 | **零编译直接运行 / 秒级导出** | 构建时间从数十秒降至 **< 10ms** |
-| 冷启动内存 / CPU | 加载 2 个 WASM + 解析 1MB 规则集 | 纯 JS 预编译正则 + O(1) 有界 LRU | 轻松满足 Cloudflare 免费版 10ms CPU 限制 |
-| 高并发防 OOM | 无界状态集合 + 默认 64 并发 | **固定容量 LRU + 512 并发背压 + 上游熔断器** | 抗随机 IP DDoS 不爆内存 |
-| 小白配置复杂度 | 分散在 6 个配置文件（YAML/SecLang/Secret） | **单文件 `aegis.config.js`** | 3 分钟零门槛上手 |
+Install project dependencies once:
 
-## 3 分钟快速上手
-
-要求：Node.js 18.18+（无需运行 `npm install`）。
-
-```bash
-# 1. 检查环境与配置
+```sh
+npm install
 npm run doctor
-
-# 2. 启动本地开发防护服务（默认监听 http://127.0.0.1:8787）
 npm run dev
-
-# 3. 另开终端测试健康检查与 WAF 拦截
-curl http://127.0.0.1:8787/health
-curl -i "http://127.0.0.1:8787/api/items?id=1%20UNION%20SELECT%201,2"
 ```
 
-## 常用命令速查
+The server listens on `127.0.0.1:8787` by default. Run `npm test` for the local functional suite and platform build checks.
 
-| 命令 | 说明 |
+## Lightweight WAF and full CRS
+
+The default lightweight engine in `src/waf.js` includes bounded, configurable checks for common SQL injection, XSS, path traversal, command injection, SSRF, sensitive-file probes, and scanner user agents. It does not load the CRS bundle, WASM files, or CRS-only packages into the Worker bundle. Requests run exactly one selected rule engine: lightweight by default, or full CRS when explicitly selected.
+
+The Cloudflare free Workers CPU limit is 10 ms per request. Keep the lightweight engine for that target; the full CRS engine is a separate profile and must be measured on the actual deployed Worker before enabling it on a free plan. The API integration adds a Cloudflare WAF rule after repeated confirmed blocks, so later requests from that source can be rejected at the edge before reaching the Worker.
+
+To enable the full OWASP CRS for Node/VPS, set `waf.engine` in `aegis.config.js`:
+
+```js
+waf: {
+  enabled: true,
+  mode: "block",
+  engine: "crs",
+  crs: {
+    maxResponseBytes: 1024 * 1024
+  }
+}
+```
+
+The CRS engine uses a checked-in source bundle and PCRE2/libinjection WASM modules. It evaluates inbound and outbound CRS phases, validates the integrity of bundled upstream files, and enforces a response inspection limit. Oversized or unreadable responses fail closed with a 502. The lightweight rules remain available as a secondary check.
+
+For Cloudflare, use `wrangler-crs.jsonc` as the worker configuration. The normal `wrangler.jsonc` continues to build the lightweight adapter.
+
+```sh
+npm run build:crs:cloudflare
+npx wrangler deploy --config wrangler-crs.jsonc
+```
+
+Refresh the source bundle manually with:
+
+```sh
+npm run rules:sync
+```
+
+This resolves the current upstream release, verifies every downloaded Git blob, compiles every source rule in strict mode, and checks representative inbound and outbound attacks before atomically replacing the checked-in bundle. Transient network errors receive a bounded retry with a timeout and backoff. A failed fetch or validation leaves the last verified bundle in place.
+
+The GitHub Actions workflow repeats the full CRS, real `workerd` runtime, and Cloudflare build checks on pushes and pull requests. On `main`, it checks for upstream releases every six hours and commits only a bundle that passed those checks.
+
+## Static error pages
+
+Edit the complete HTML files in `respond/`:
+
+- `403.html` for WAF denials.
+- `404.html` for missing routes.
+- `5xx.html` for origin, worker, and internal server failures.
+
+Each source must be a complete HTML document smaller than 256 KiB. The only runtime template values are `{{status}}`, `{{ruleId}}`, and `{{errorCode}}`; inserted values are HTML-escaped. Pages are served with a restrictive Content Security Policy and `no-store` headers. Browser requests that accept HTML receive the page; API clients receive JSON. `HEAD` responses keep the status and headers but have no body.
+
+`npm run build` emits standalone `dist/<platform>/errors/403.html`, `404.html`, and `5xx.html` files and embeds the same page source in the generated worker. The Cloudflare adapters import the `respond/*.html` files with Wrangler's `Text` rule. For other adapters, an optional `errorPages` object in `aegis.config.js` can provide trusted inline HTML pages.
+
+## Routes and configuration
+
+`aegis.config.js` is the main configuration. It defines route targets, allowed hosts, request limits, rate limits, WAF rules, and response headers. A route can forward to an origin or invoke a registered function such as the built-in `/health` handler. The proxy streams origin responses and converts origin errors into the configured static 5xx page for browser requests.
+
+Custom lightweight WAF rules can be added to `waf.customRules`:
+
+```js
+customRules: [
+  { id: "private-path", target: "path", pattern: /^\/private/i, message: "Restricted path" }
+]
+```
+
+The default guardrails are a 2 KiB URL limit, 64 normalized header names, 1 MiB for declared and WAF-inspected request bodies, 128 active requests, and a shared 16 MiB per-instance request/CRS response inspection buffer. Oversized requests return 413/431; active-request or buffer pressure returns 503 with `Retry-After`. The byte budget covers EdgeAegis's application inspection copies, not the platform's network buffers, base runtime memory, or compiled CRS WebAssembly memory. Routes with `inspectBody: false` stream their request body without buffering; when a request has no declared `Content-Length`, that streaming path is bounded by the hosting runtime rather than `maxBodyBytes`.
+
+The lightweight engine scans up to 64 KiB of a request body by default (configurable up to 256 KiB), while it buffers at most `limits.maxBodyBytes`. Full CRS mode inspects the complete buffered request body, defaulting to 1 MiB, and caps each response at `waf.crs.maxResponseBytes` (default 1 MiB). Request and CRS response inspection share `limits.maxBufferedBodyBytes`; response inspection reserves three times each chunk size for the stream tee, accumulated chunks, and contiguous inspection copy. PCRE2 applies a 100,000-match limit, depth limit of 1,000, and 64 MiB WebAssembly memory limit. These resource caps bound inputs and regex work, but do not provide a strict per-request CPU-time deadline; verify full CRS against the target provider's CPU quota.
+
+## Commands
+
+| Command | Purpose |
 | --- | --- |
-| `npm run dev` | 本地开发模式启动（监听 `127.0.0.1:8787`） |
-| `npm run start` | 生产模式启动（监听 `0.0.0.0:8787`，支持优雅停机） |
-| `npm run build` | 生成 Cloudflare Workers 等平台的极速部署入口 |
-| `npm run doctor` | 检查 Node 版本与 `aegis.config.js` 合法性 |
-| `npm run bench` | 运行 10,000 次请求本地 CPU 耗时与 RSS 内存自测 |
-| `npm test` | 运行内置 `node:test` 全套单元测试与并发压测 |
+| `npm run dev` | Start the local server on loopback. |
+| `npm run start` | Start the Node server for production use. |
+| `npm run build [platform]` | Generate a platform worker and static error pages. |
+| `npm run doctor` | Load the config and report the runtime version. |
+| `npm run bench` | Run the built-in lightweight WAF benchmark. |
+| `npm test` | Run lightweight, SecLang, CRS integration, real `workerd`, and bundle checks. |
+| `npm run build:crs:cloudflare` | Dry-run the CRS Cloudflare worker bundle. |
+| `npm run rules:sync` | Fetch, verify, and compile the latest registered rules. |
 
-## 核心特性
+## Development docs
 
-1. **两阶段零回溯 WAF 引擎 (`src/waf.js`)**：启动期一次编译全部正则；请求期先走高频字符快筛（Fast Prefilter），95%+ 正常流量直接短路跳过正则，单次正常请求 CPU 耗时低于 `0.05ms`。内置 SQLi、XSS、目录穿越、命令注入、SSRF、敏感文件探测（`.env`/`.git`）、恶意扫描器拦截，并支持 3 行代码写自定义规则。
-2. **有界 O(1) LRU 限流与自动封禁 (`src/lru.js`)**：令牌桶算法平滑限流 + 连续攻击自动临时封禁。底层采用固定容量 `BoundedLRU`（默认 10,000 IP），即使遭遇随机源 IP 洪泛攻击，内存占用也恒定在 2MB 以内。
-3. **高并发反向代理与熔断 (`src/proxy.js`)**：流式透传上游响应（零内存缓冲拷贝）、自动剥离 Hop-by-hop 头、单上游连续失败自动熔断 15 秒并快速失败（503），防止慢上游拖垮整个边缘实例。
-4. **全平台一套代码运行 (`src/adapters/`)**：基于 Web Standard Fetch API，一套 `src/shield.js` 同时无缝运行在 Cloudflare Workers、Vercel Edge、Netlify Edge、腾讯云 EdgeOne、阿里云 ESA 与 Node.js VPS。
+- [Configuration and first request](docs/TUTORIAL.md)
+- [Build and deploy](docs/DEPLOYMENT.md)
 
-## 教学与进阶文档
-
-- [小白从 0 到 1 保姆级教学文档](docs/TUTORIAL.md)：手把手教你配置源站、写自定义规则、配置白名单与自定义 403 页面。
-- [多云平台零构建部署与高并发调优指南](docs/DEPLOYMENT.md)：Cloudflare / Vercel / Netlify / EdgeOne / ESA / Docker VPS 一键上线与参数调优。
-
-## 许可证
+## License
 
 Apache-2.0

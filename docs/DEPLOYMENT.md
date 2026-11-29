@@ -1,45 +1,67 @@
-# EdgeAegis v2 多云平台部署与高并发调优指南
+# EdgeAegis build and deployment
 
-由于 EdgeAegis v2 采用**零依赖纯 ESM** 架构，所有主流边缘云平台均无需执行繁重的 `npm install` 和 TypeScript 编译，可在数秒内完成上线。
+EdgeAegis provides a lightweight Fetch API shield by default. The full native SecLang/OWASP CRS engine is an explicit option because it includes a verified rules bundle and WASM backends.
 
-## 1. Cloudflare Workers（推荐，免费版即支持高并发）
+## Local build
 
-`wrangler.jsonc` 已默认指向 `src/adapters/cloudflare.js`：
+Use Node.js 18.18 or newer for the lightweight server. The CRS engine needs Node.js 20.19 or newer; building a Cloudflare worker with Wrangler needs Node.js 22.12 or newer.
 
-```bash
-# 直接部署（无需 build）
-npx wrangler deploy
+```sh
+npm install
+npm run doctor
+npm test
+npm run build cloudflare
 ```
 
-**Cloudflare 内存与 CPU 最佳实践**：
-- `shield` 实例定义在模块顶层（冷启动仅初始化 1 次，热请求 0ms 初始化开销）。
-- 免费版单次请求 CPU 上限 10ms，EdgeAegis v2 正常放行单次耗时约 `0.02–0.05ms`，留出超过 99% 的安全余量。
+The platform build writes a worker entry under `dist/<platform>/` and standalone `errors/403.html`, `errors/404.html`, and `errors/5xx.html` pages. The generated worker embeds the trusted page source, so error handling stays self-contained at runtime.
 
-## 2. Vercel Edge Functions
+## Cloudflare Workers
 
-`vercel.json` 已将全站流量路由至 `src/adapters/vercel.js`（已声明 `export const runtime = "edge"`）：
+The normal configuration uses the lightweight adapter and text modules for the editable `respond/*.html` files:
 
-```bash
-npx vercel --prod
+```sh
+npx wrangler deploy --config wrangler.jsonc
 ```
 
-## 3. Netlify Edge Functions
+To use full CRS inspection, build and deploy the CRS-specific adapter:
 
-项目自带 `netlify.toml`，将 `src/adapters/netlify.js` 复制或链接至 `netlify/edge-functions/edgeaegis.js` 后直接推送 Git 即可自动部署。
-
-## 4. 腾讯云 EdgeOne / 阿里云 ESA
-
-直接将 `src/adapters/generic-edge.js` 作为边缘函数入口提交部署即可，自动识别 `eo-connecting-ip` 与 `ali-real-client-ip`。
-
-## 5. 自有 VPS / Docker 高并发生产部署
-
-### Docker 一键运行
-```bash
-docker build -t edgeaegis:v2 .
-docker run -d --name edgeaegis -p 8787:8787 --restart unless-stopped edgeaegis:v2
+```sh
+npm run build:crs:cloudflare
+npx wrangler deploy --config wrangler-crs.jsonc
 ```
 
-### 高并发调优建议（Nginx / Caddy 前置 TLS）
-1. 在 VPS 上保持 EdgeAegis 监听 `127.0.0.1:8787`，前方由 Caddy 或 Nginx 终结 HTTPS / HTTP3，并透传 `X-Real-IP`。
-2. 根据机器核数，可通过 PM2 cluster 模式或 systemd 启动多个进程（每进程常驻内存仅约 25–40MB）。
-3. 高并发场景可在 `aegis.config.js` 中将 `limits.maxConcurrentRequests` 调至 `1024`~`2048`，并将 `rateLimit.maxTrackedIps` 调至 `50000`（约占 8MB 内存）。
+The CRS adapter compiles the bundled SecLang rules, PCRE2, and libinjection modules during worker build. Response body inspection is bounded per response by `waf.crs.maxResponseBytes` and shares the `limits.maxBufferedBodyBytes` per-instance budget with request inspection. If aggregate buffers are full, the request receives a retryable 503 instead of buffering past the configured cap.
+
+## Node.js and VPS
+
+```sh
+HOST=127.0.0.1 PORT=8787 npm run start
+```
+
+The Node CLI reads static pages from `respond/` at startup. Set `waf.engine: "crs"` in `aegis.config.js` to load the full rule bundle. Keep TLS termination and verified client-IP forwarding at a trusted reverse proxy; do not trust arbitrary client-supplied IP headers.
+
+## Vercel, Netlify, EdgeOne, and ESA
+
+Use the adapter and deployment configuration already configured for the target project. The common lightweight shield runs on all adapters. To customize error HTML directly in those adapters, set trusted complete HTML strings in `aegis.config.js`:
+
+```js
+errorPages: {
+  "403": "<!doctype html><html lang=\"zh-CN\"><body><h1>访问受限</h1></body></html>",
+  "404": "<!doctype html><html lang=\"zh-CN\"><body><h1>页面不存在</h1></body></html>",
+  "5xx": "<!doctype html><html lang=\"zh-CN\"><body><h1>服务暂不可用</h1></body></html>"
+}
+```
+
+Edit `respond/` and use the generated worker build when the deployment flow bundles local static files. All configured error pages are checked as complete HTML smaller than 256 KiB. API clients continue to receive JSON.
+
+## Rule updates
+
+The upstream registry is `rules/seclang-upstreams.json`. A manual update is:
+
+```sh
+npm run rules:sync
+npm test
+npm run build:crs:cloudflare
+```
+
+The scheduled GitHub Actions workflow runs every six hours on `main`. It checks the current bundle on the test matrix, retries transient upstream fetch failures with a timeout and bounded backoff, verifies Git blob and SHA-256 checksums, compiles every source SecLang statement in strict mode, checks common inbound and outbound attacks, and performs a Cloudflare dry run. Only a bundle that passes those checks can be committed by the scheduled job.

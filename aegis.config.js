@@ -17,14 +17,15 @@ export default {
 
   // 高并发与内存保护边界
   limits: {
-    maxBodyBytes: 1024 * 1024,       // 单次请求体上限 1MB（防大包耗尽内存）
+    maxBodyBytes: 1024 * 1024,       // 声明长度及 WAF 检查的请求体上限 1MB
+    maxBufferedBodyBytes: 16 * 1024 * 1024, // 每实例共享的请求和 CRS 响应检查缓冲预算
     maxUrlLength: 2048,              // URL 最大长度
-    maxHeadersCount: 64,             // 请求头数量上限
-    maxConcurrentRequests: 512,      // 单实例最大并发请求数（超限返回 503 背压保护）
+    maxHeadersCount: 64,             // 标准化后的请求头名称数量上限
+    maxConcurrentRequests: 128,      // 单实例最大并发请求数（超限返回 503 背压保护）
     upstreamTimeoutMs: 10000         // 上游回源超时 10 秒
   },
 
-  // 高频限流与自动临时封禁（有界 LRU 内存结构，固定占用 < 2MB，杜绝 DDoS OOM）
+  // 高频限流与自动临时封禁（LRU 跟踪条目有明确上限；实际内存随数据量变化）
   rateLimit: {
     enabled: true,
     maxTrackedIps: 10000,            // 最多跟踪 1 万个活跃 IP（超出自动淘汰最久未活跃项）
@@ -34,10 +35,13 @@ export default {
     attackThreshold: 3               // 60 秒内命中 3 次 WAF 拦截即自动临时封禁
   },
 
-  // 零依赖轻量 WAF 防护开关（无 WASM，单次请求 CPU < 0.05ms）
+  // 同一请求只运行所选规则引擎；轻量规则适合 10ms CPU 免费 Worker 预算。
   waf: {
     enabled: true,
     mode: "block",                   // "block"（拦截并返回403）| "monitor"（仅记录放行）
+    // 可选：设为 "crs" 启用完整 SecLang/OWASP CRS（需安装依赖并构建 native 引擎）
+    // engine: "crs",
+    // crs: { maxResponseBytes: 1024 * 1024 },
     inspectBody: true,               // 是否检测 JSON/表单请求体
     maxInspectBodyBytes: 65536,      // 仅扫描前 64KB 请求体，避免大文本拖慢 CPU
     rules: {
@@ -80,5 +84,8 @@ export default {
     "x-content-type-options": "nosniff",
     "x-frame-options": "DENY",
     "referrer-policy": "strict-origin-when-cross-origin"
-  }
+  },
+
+  // 可选静态错误页字符串，供无法直接导入 respond/*.html 的平台适配器使用。
+  // errorPages: { "403": "<!doctype html><html>...</html>", "404": "...", "5xx": "..." }
 };

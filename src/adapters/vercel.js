@@ -2,7 +2,7 @@ import config from "../../aegis.config.js";
 import health from "../../functions/health.js";
 import { createShield } from "../shield.js";
 
-const shield = createShield(config, { functions: { health } });
+const shield = createShield(config, { functions: { health }, htmlErrors: config.errorPages || {} });
 
 export const runtime = "edge";
 

@@ -1,6 +1,6 @@
-# EdgeAegis v2 小白从 0 到 1 保姆级教学文档
+# EdgeAegis 配置与首次运行
 
-本教程面向零安全运维基础的开发者，带你用最简单的方式保护你的网站或 API。
+本教程介绍轻量 WAF 的基本设置、静态错误页和可选的完整 OWASP CRS。Node.js 18.18+ 可运行轻量模式；启用 SecLang/CRS 需要 Node.js 20.19+。
 
 ## 第一步：理解 EdgeAegis 的工作原理
 
@@ -82,13 +82,31 @@ waf: {
 }
 ```
 
-## 第三步：自定义 403 拦截页面
+## 第三步：编辑静态错误页
 
-直接编辑 `respond/403.html`，支持使用 `{{ruleId}}` 占位符显示命中的规则编号。
-- 如果请求头带 `Accept: text/html`（浏览器访问），自动返回精美的 HTML 页面；
-- 如果是 API 请求（如 `curl` / `fetch`），自动返回标准 JSON：`{"error":"waf_blocked","rule":"waf-sqli"}`。
+编辑 `respond/403.html`、`respond/404.html` 和 `respond/5xx.html`。这些是完整 HTML 文件，大小上限为 256 KiB。可使用 `{{status}}`、`{{ruleId}}`、`{{errorCode}}` 占位符；运行时插入值会先转义。
 
-## 第四步：添加自己的同运行时业务函数
+- 带 `Accept: text/html` 的浏览器请求会收到静态 HTML 页。
+- API 请求会收到 JSON 错误，不会把 HTML 发给客户端程序。
+- 所有页都设置 `no-store`、CSP、`nosniff` 和 `noindex` 响应头。
+- `npm run build` 会在 `dist/<platform>/errors/` 生成独立静态页面。
+
+## 第四步：启用完整 OWASP CRS（可选）
+
+在 `aegis.config.js` 的 `waf` 中配置：
+
+```js
+waf: {
+  enabled: true,
+  mode: "block",
+  engine: "crs",
+  crs: { maxResponseBytes: 1024 * 1024 }
+}
+```
+
+Node/VPS 启动时会加载仓库中的完整 SecLang 规则及 WASM 检测后端。Cloudflare 项目改用 `wrangler-crs.jsonc` 构建。手动更新规则使用 `npm run rules:sync`；下载、校验或严格编译失败时，不会替换当前规则 bundle。
+
+## 第五步：添加自己的同运行时业务函数
 
 如果你想直接在边缘节点写一个极速接口（无需后端服务器）：
 
@@ -101,10 +119,11 @@ waf: {
 2. 在 `src/cli.js` 或云平台适配器 `src/adapters/cloudflare.js` 的 `functions` 对象中注册 `hello`。
 3. 在 `aegis.config.js` 的 `routes` 中添加 `{ pattern: "/hello", target: "function:hello" }` 即可！
 
-## 第五步：本地压测与上线前自检
+## 第六步：本地压测与上线前自检
 
 ```bash
 npm run doctor   # 校验配置是否合法
 npm test         # 运行自动化安全与并发测试
 npm run bench    # 实测 10,000 次请求的 CPU 耗时与内存占用
+npm run build:crs:cloudflare # 检查完整 CRS Worker bundle
 ```
