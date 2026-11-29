@@ -43,6 +43,22 @@ test("negotiates browser HTML while keeping API errors JSON and HEAD empty", asy
   assert.equal(wantsHtml(new Request("https://site.example/", { headers: { accept: "text/html;q=0" } })), false);
 });
 
+test("default HTML error pages use readable titles and metadata without decorative separators", async () => {
+  const request = new Request("https://site.example/", { headers: { accept: "text/html" } });
+  for (const [status, errorCode, ruleId] of [
+    [403, "waf_blocked", "rule-42"],
+    [404, "route_not_found", undefined],
+    [413, "body_too_large", undefined],
+    [502, "upstream_error", undefined],
+  ]) {
+    const response = createErrorPageResponse(request, status, errorCode, ruleId);
+    const html = await response.text();
+    assert.match(html, new RegExp(`<title>EdgeAegis HTTP ${status}</title>`));
+    assert.doesNotMatch(html, /\u00b7/);
+    if (status === 403) assert.match(html, /HTTP 403 Rule rule-42/);
+  }
+});
+
 test("WAF, route-not-found, overload, and upstream failures use their custom static pages", async () => {
   const config = {
     rateLimit: { enabled: false },
@@ -120,6 +136,7 @@ test("validates custom pages before serving and emits standalone static HTML fil
       const html = await readFile(join(directory, `${name}.html`), "utf8");
       assert.match(html, /<html\b/i);
       assert.doesNotMatch(html, /\{\{(?:status|errorCode|ruleId)\}\}/);
+      assert.doesNotMatch(html, /\u00b7/);
     }
   } finally {
     await rm(directory, { recursive: true, force: true });
