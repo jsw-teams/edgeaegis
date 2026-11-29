@@ -75,7 +75,7 @@
     "@noble/hashes": "^2.4.0",
     "@xmldom/xmldom": "^0.9.12",
     "ipaddr.js": "^2.5.0",
-    "xpath": "^0.0.35"
+    "xpath": "^0.1.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
