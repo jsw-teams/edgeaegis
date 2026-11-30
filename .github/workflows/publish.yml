@@ -1,0 +1,218 @@
+name: Publish EdgeAegis to npm and GitHub Releases
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - package.json
+      - src/**
+      - tools/**
+      - rules/**
+      - respond/**
+      - functions/**
+      - docs/**
+      - README.md
+      - NOTICE
+      - .github/workflows/publish.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: edgeaegis-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'jsw-teams/edgeaegis' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+      - run: npm install --no-package-lock --no-audit --no-fund
+      - run: npm test
+
+  pack:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      filename: ${{ steps.archive.outputs.filename }}
+      integrity: ${{ steps.archive.outputs.integrity }}
+      version: ${{ steps.archive.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm install --no-package-lock --no-audit --no-fund
+      - run: npm run build:crs:cloudflare
+      - name: Pack the verified public package
+        id: archive
+        shell: bash
+        run: |
+          npm pack --pack-destination "$RUNNER_TEMP" --json > "$RUNNER_TEMP/package-info.json"
+          node --input-type=module <<'NODE'
+          import { appendFile, readFile, writeFile } from 'node:fs/promises';
+          import { execFileSync } from 'node:child_process';
+          import { createHash } from 'node:crypto';
+          import { join } from 'node:path';
+          const root = process.env.RUNNER_TEMP;
+          const [archive] = JSON.parse(await readFile(join(root, 'package-info.json'), 'utf8'));
+          const pkg = JSON.parse(await readFile('package.json', 'utf8'));
+          if (pkg.name !== 'edgeaegis' || pkg.private || pkg.publishConfig?.access !== 'public' || !/^\d{4}\.\d{1,2}\.\d+$/.test(pkg.version)) {
+            throw new Error('Unexpected EdgeAegis publication identity or version');
+          }
+          const bytes = await readFile(join(root, archive.filename));
+          const integrity = `sha512-${createHash('sha512').update(bytes).digest('base64')}`;
+          if (integrity !== archive.integrity) throw new Error('npm pack integrity mismatch');
+          const entries = execFileSync('tar', ['-tzf', join(root, archive.filename)], { encoding: 'utf8' }).split('\n').filter(Boolean);
+          for (const required of ['package/src/index.js', 'package/src/shield.js', 'package/rules/seclang-bundle.json', 'package/NOTICE']) {
+            if (!entries.includes(required)) throw new Error(`Required release file is missing: ${required}`);
+          }
+          if (entries.some((entry) => /^package\/(secret|\.github|\.env)(\/|$)/.test(entry))) throw new Error('Private configuration was included in the npm archive');
+          await writeFile(join(root, `${archive.filename}.sha256`), `${createHash('sha256').update(bytes).digest('hex')}  ${archive.filename}\n`);
+          await writeFile(join(root, 'publication.json'), JSON.stringify({ name: pkg.name, version: pkg.version, filename: archive.filename, integrity, commit: process.env.GITHUB_SHA }));
+          await appendFile(process.env.GITHUB_OUTPUT, `filename=${archive.filename}\nintegrity=${integrity}\nversion=${pkg.version}\n`);
+          NODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: edgeaegis-verified-package-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/${{ steps.archive.outputs.filename }}
+            ${{ runner.temp }}/${{ steps.archive.outputs.filename }}.sha256
+            ${{ runner.temp }}/publication.json
+          retention-days: 7
+
+  publish:
+    needs: pack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: Install npm with trusted publishing support
+        run: npm install --global 'npm@^11.15.0' --ignore-scripts --no-audit --no-fund
+      - uses: actions/download-artifact@v4
+        with:
+          name: edgeaegis-verified-package-${{ github.sha }}
+          path: ${{ runner.temp }}/verified-package
+      - name: Verify the exact tested archive
+        env:
+          PACKAGE_FILENAME: ${{ needs.pack.outputs.filename }}
+          PACKAGE_INTEGRITY: ${{ needs.pack.outputs.integrity }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { createHash } from 'node:crypto';
+          import { readFile } from 'node:fs/promises';
+          import { join } from 'node:path';
+          const archive = await readFile(join(process.env.RUNNER_TEMP, 'verified-package', process.env.PACKAGE_FILENAME));
+          const integrity = `sha512-${createHash('sha512').update(archive).digest('base64')}`;
+          if (integrity !== process.env.PACKAGE_INTEGRITY) throw new Error('Verified EdgeAegis archive changed before publication');
+          NODE
+      - name: Check whether this exact version is already published
+        id: existing
+        env:
+          PACKAGE_VERSION: ${{ needs.pack.outputs.version }}
+          PACKAGE_INTEGRITY: ${{ needs.pack.outputs.integrity }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { appendFile } from 'node:fs/promises';
+          const url = `https://registry.npmjs.org/edgeaegis/${encodeURIComponent(process.env.PACKAGE_VERSION)}?check=${Date.now()}`;
+          const response = await fetch(url, { headers: { 'cache-control': 'no-cache' }, signal: AbortSignal.timeout(15000) });
+          let published = false;
+          if (response.ok) {
+            const pkg = await response.json();
+            if (pkg.name !== 'edgeaegis' || pkg.version !== process.env.PACKAGE_VERSION || pkg.dist?.integrity !== process.env.PACKAGE_INTEGRITY) {
+              throw new Error('This EdgeAegis version already exists with different contents; increment the package version');
+            }
+            published = true;
+          } else if (response.status !== 404) {
+            throw new Error(`npm publication preflight returned HTTP ${response.status}`);
+          }
+          await appendFile(process.env.GITHUB_OUTPUT, `published=${published}\n`);
+          NODE
+      - name: Publish the tested archive using npm trusted publishing
+        if: steps.existing.outputs.published != 'true'
+        env:
+          PACKAGE_FILENAME: ${{ needs.pack.outputs.filename }}
+        run: npm publish "$RUNNER_TEMP/verified-package/$PACKAGE_FILENAME" --tag latest --access public --provenance --ignore-scripts
+      - name: Verify npm availability and latest tag
+        env:
+          PACKAGE_VERSION: ${{ needs.pack.outputs.version }}
+          PACKAGE_INTEGRITY: ${{ needs.pack.outputs.integrity }}
+        run: |
+          node --input-type=module <<'NODE'
+          const endpoint = `https://registry.npmjs.org/edgeaegis/${encodeURIComponent(process.env.PACKAGE_VERSION)}`;
+          const deadline = Date.now() + 25 * 60 * 1000;
+          while (Date.now() < deadline) {
+            const response = await fetch(`${endpoint}?check=${Date.now()}`, { headers: { 'cache-control': 'no-cache' }, signal: AbortSignal.timeout(15000) }).catch(() => null);
+            if (response?.ok) {
+              const pkg = await response.json();
+              if (pkg.dist?.integrity !== process.env.PACKAGE_INTEGRITY) throw new Error('npm archive differs from the tested EdgeAegis package');
+              const tags = await fetch(`https://registry.npmjs.org/-/package/edgeaegis/dist-tags?check=${Date.now()}`, { headers: { 'cache-control': 'no-cache' }, signal: AbortSignal.timeout(15000) }).catch(() => null);
+              if (tags?.ok && (await tags.json()).latest === process.env.PACKAGE_VERSION) process.exit(0);
+            }
+            if (response && !response.ok && ![404, 429, 500, 502, 503, 504].includes(response.status)) throw new Error(`npm publication verification returned HTTP ${response.status}`);
+            console.log('Waiting for npm publication checks and the latest tag');
+            await new Promise((resolve) => setTimeout(resolve, 15000));
+          }
+          throw new Error('npm did not expose the verified EdgeAegis package as latest');
+          NODE
+
+  release:
+    needs: [pack, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: edgeaegis-verified-package-${{ github.sha }}
+          path: ${{ runner.temp }}/verified-package
+      - name: Create or update the GitHub Release for the published package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_VERSION: ${{ needs.pack.outputs.version }}
+          PACKAGE_FILENAME: ${{ needs.pack.outputs.filename }}
+        run: |
+          tag="v$PACKAGE_VERSION"
+          archive="$RUNNER_TEMP/verified-package/$PACKAGE_FILENAME"
+          checksum="$archive.sha256"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$archive" "$checksum" --clobber
+          else
+            gh release create "$tag" "$archive" "$checksum" --target "$GITHUB_SHA" --generate-notes --title "EdgeAegis $PACKAGE_VERSION"
+          fi
+          gh release view "$tag" --json tagName,name,publishedAt,assets
