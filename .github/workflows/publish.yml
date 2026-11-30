@@ -85,7 +85,7 @@ jobs:
           const integrity = `sha512-${createHash('sha512').update(bytes).digest('base64')}`;
           if (integrity !== archive.integrity) throw new Error('npm pack integrity mismatch');
           const entries = execFileSync('tar', ['-tzf', join(root, archive.filename)], { encoding: 'utf8' }).split('\n').filter(Boolean);
-          for (const required of ['package/src/index.js', 'package/src/shield.js', 'package/rules/seclang-bundle.json', 'package/NOTICE']) {
+          for (const required of ['package/src/index.js', 'package/src/shield.js', 'package/rules/seclang-bundle.json', 'package/LICENSE']) {
             if (!entries.includes(required)) throw new Error(`Required release file is missing: ${required}`);
           }
           if (entries.some((entry) => /^package\/(secret|\.github|\.env)(\/|$)/.test(entry))) throw new Error('Private configuration was included in the npm archive');
