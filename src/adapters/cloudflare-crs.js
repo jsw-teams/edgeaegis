@@ -8,6 +8,7 @@ import PCRE2 from "../../scr/seclang/vendor/pcre2.wasm";
 import INJECTION from "../../scr/seclang/vendor/libinjection.wasm";
 import { createCrsWaf } from "../crs-engine.js";
 import { createShield } from "../shield.js";
+import { getTrustedClientIp } from "../client-ip.js";
 
 const wafInspector = await createCrsWaf(bundle, {
   pcre2Module: PCRE2,
@@ -29,7 +30,7 @@ export default {
     return shield.handle(request, {
       env,
       ctx,
-      clientIp: request.headers.get("cf-connecting-ip") || undefined,
+      clientIp: getTrustedClientIp(request, "cloudflare"),
     });
   },
 };

@@ -84,6 +84,23 @@ The default guardrails are a 2 KiB URL limit, 64 normalized header names, 1 MiB 
 
 The lightweight engine scans up to 64 KiB of a request body by default (configurable up to 256 KiB), while it buffers at most `limits.maxBodyBytes`. Full CRS mode inspects the complete buffered request body, defaulting to 1 MiB, and caps each response at `waf.crs.maxResponseBytes` (default 1 MiB). Request and CRS response inspection share `limits.maxBufferedBodyBytes`; response inspection reserves three times each chunk size for the stream tee, accumulated chunks, and contiguous inspection copy. PCRE2 applies a 100,000-match limit, depth limit of 1,000, and 64 MiB WebAssembly memory limit. These resource caps bound inputs and regex work, but do not provide a strict per-request CPU-time deadline; verify full CRS against the target provider's CPU quota.
 
+### IP groups for free edge functions
+
+Use `ipGroups` for reusable IPv4 and IPv6 CIDR blocks without depending on paid provider-side IP Group APIs or runtime network lookups:
+
+```js
+ipGroups: [
+  { id: "known-abuse", action: "block", cidrs: ["198.51.100.0/24", "2001:db8:dead::/48"] },
+  { id: "trusted-office", action: "allow", cidrs: ["203.0.113.8/32"] }
+]
+```
+
+These documentation ranges are examples only. Replace them with reviewed addresses before using the rules. EdgeAegis compiles lists into IPv4/IPv6 prefix tries at startup, allows up to 32 groups and 512 CIDRs, and matches in at most 32 or 128 bit steps. Block groups run before local rate limiting and WAF inspection; block always wins over overlapping allow groups. Allow groups bypass both, like `waf.allowIps`. Invalid CIDRs and duplicate same-action prefixes fail during startup instead of silently weakening the policy.
+
+Adapters use provider-specific client-IP headers and do not fall back to arbitrary `X-Real-IP` or `X-Forwarded-For` values. Cloudflare uses `CF-Connecting-IP`; Tencent EdgeOne uses `EO-Connecting-IP`; ESA uses `ali-real-client-ip`. ESA adds that header through Managed Conversion, which must be enabled for the site. See the [ESA Managed Conversion guide](https://help.aliyun.com/zh/edge-security-acceleration/esa/user-guide/managed-conversion).
+
+Tencent documents managed IP groups as Standard and Enterprise plan features, while the free EO package provides basic WAF and DDoS protection. EdgeAegis's local matcher provides the same CIDR-based block/allow checks inside an EdgeAegis function on the free plan without invoking a paid IP-group service. See [EO IP Groups](https://edgeone.ai/document/57246) and the [EO Free Plan](https://cloud.tencent.com/document/product/1552/118985).
+
 ## Commands
 
 | Command | Purpose |
@@ -91,6 +108,9 @@ The lightweight engine scans up to 64 KiB of a request body by default (configur
 | `npm run dev` | Start the local server on loopback. |
 | `npm run start` | Start the Node server for production use. |
 | `npm run build [platform]` | Generate a platform worker and static error pages. |
+| `npm run build:cloudflare` | Build the Cloudflare lightweight Worker entry. |
+| `npm run build:esa` | Build the Alibaba ESA Fetch API function entry. |
+| `npm run build:edgeone` | Build the Tencent EdgeOne Fetch API function entry. |
 | `npm run doctor` | Load the config and report the runtime version. |
 | `npm run bench` | Run the built-in lightweight WAF benchmark. |
 | `npm test` | Run lightweight, SecLang, CRS integration, real `workerd`, and bundle checks. |

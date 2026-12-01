@@ -29,7 +29,9 @@ test("the v2 shield can opt into the verified full OWASP CRS engine", async (t) 
     },
   );
 
-  const normal = await shield.handle(new Request("https://site.example/search?q=ordinary+text"));
+  const normal = await shield.handle(new Request("https://site.example/search?q=ordinary+text"), {
+    clientIp: "192.0.2.9",
+  });
   assert.equal(normal.status, 200);
 
   for (const payload of [

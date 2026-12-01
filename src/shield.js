@@ -14,6 +14,7 @@ import { createWafEngine } from "./waf.js";
 import { createRouter } from "./router.js";
 import { createProxyHandler } from "./proxy.js";
 import { createErrorPageResponse, validateErrorPage } from "./error-pages.js";
+import { compileIpGroups } from "./ip-groups.js";
 
 const TEXT_BODY_RE = /^(?:application\/json|application\/x-www-form-urlencoded|text\/|application\/xml|application\/graphql)/i;
 
@@ -40,6 +41,7 @@ export function createShield(config = {}, runtime = {}) {
 
   const publicHosts = new Set((config.publicHosts || []).map((h) => h.toLowerCase()));
   const rateLimiter = new RateLimiter(config.rateLimit || {});
+  const ipGroups = compileIpGroups(config.ipGroups || []);
   const waf = createWafEngine(config.waf || {});
   const wafInspector = config.waf?.engine === "crs" ? runtime.wafInspector : null;
   if (config.waf?.engine === "crs" && typeof wafInspector?.inspect !== "function")
@@ -64,6 +66,7 @@ export function createShield(config = {}, runtime = {}) {
   const stats = {
     totalRequests: 0,
     blockedWaf: 0,
+    blockedIpGroups: 0,
     blockedRateLimit: 0,
     rejectedOverload: 0,
     proxied: 0,
@@ -258,14 +261,19 @@ export function createShield(config = {}, runtime = {}) {
       }
 
       // 4. 客户端 IP 提取（优先信任云平台/Node 传入的 verifiedClientIp）
-      const clientIp =
-        ctx.clientIp ||
-        request.headers.get("cf-connecting-ip") ||
-        request.headers.get("x-real-ip") ||
-        "127.0.0.1";
+      const clientIp = ctx.clientIp || "";
+
+      // Static IP groups short-circuit before per-instance rate tracking and
+      // body inspection, independent of paid provider-side IP-group APIs.
+      const ipGroupMatch = ipGroups.match(clientIp);
+      if (ipGroupMatch?.action === "block") {
+        stats.blockedIpGroups += 1;
+        onEvent?.({ type: "ip_group_block", ip: clientIp, path: url.pathname, groupId: ipGroupMatch.id });
+        return makeBlockedResponse(request, 403, "ip_group_blocked", `ip-group-${ipGroupMatch.id}`);
+      }
 
       // 5. 限流与封禁检查
-      const allowlisted = waf.isAllowlisted(url.pathname, clientIp);
+      const allowlisted = ipGroupMatch?.action === "allow" || waf.isAllowlisted(url.pathname, clientIp);
       if (!allowlisted) {
         const rate = rateLimiter.check(clientIp);
         if (!rate.allowed) {

@@ -1,6 +1,7 @@
 import config from "../../aegis.config.js";
 import health from "../../functions/health.js";
 import { createShield } from "../shield.js";
+import { getTrustedClientIp } from "../client-ip.js";
 
 const shield = createShield(config, { functions: { health }, htmlErrors: config.errorPages || {} });
 
@@ -12,11 +13,7 @@ export default {
     return shield.handle(request, {
       env,
       ctx,
-      clientIp:
-        request.headers.get("eo-connecting-ip") ||
-        request.headers.get("ali-real-client-ip") ||
-        request.headers.get("x-real-ip") ||
-        undefined
+      clientIp: getTrustedClientIp(request, "edgeone") || getTrustedClientIp(request, "esa")
     });
   }
 };

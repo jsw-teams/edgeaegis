@@ -8,6 +8,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createShield } from "./shield.js";
 import { startNodeServer } from "./server.js";
+import { getTrustedClientIp, supportedClientIpPlatforms } from "./client-ip.js";
 import healthFn from "../functions/health.js";
 
 const [, , command = "help", arg1] = process.argv;
@@ -67,6 +68,8 @@ async function runServer(isDev) {
 }
 
 async function runBuild(platform = "cloudflare") {
+  if (!supportedClientIpPlatforms.includes(platform))
+    throw new Error(`Unsupported platform "${platform}". Choose: ${supportedClientIpPlatforms.join(", ")}`);
   const config = await loadUserConfig();
   if (config.waf?.engine === "crs")
     throw new Error("The generic build uses the lightweight adapter; use wrangler-crs.jsonc and npm run build:crs:cloudflare for Cloudflare CRS builds");
@@ -78,13 +81,14 @@ async function runBuild(platform = "cloudflare") {
   const entry = `import config from "../../aegis.config.js";
 import health from "../../functions/health.js";
 import { createShield } from "../../src/shield.js";
+import { getTrustedClientIp } from "../../src/client-ip.js";
 
 const htmlErrors = ${JSON.stringify(htmlErrors)};
 const shield = createShield(config, { functions: { health }, htmlErrors });
 
 export default {
   async fetch(request, env, ctx) {
-    return shield.handle(request, { env, ctx });
+    return shield.handle(request, { env, ctx, clientIp: getTrustedClientIp(request, ${JSON.stringify(platform)}) });
   }
 };
 `;
@@ -162,7 +166,7 @@ switch (command) {
 常用命令:
   npm run dev               启动本地开发防护服务 (127.0.0.1:8787)
   npm run start             启动生产环境高并发服务 (0.0.0.0:8787)
-  npm run build [platform]  生成边缘部署入口 (cloudflare/vercel/netlify/edgeone/esa)
+  npm run build [platform]  生成边缘部署入口 (${supportedClientIpPlatforms.join("/")})
   npm run doctor            检查运行环境与配置文件
   npm run bench             运行 10,000 次请求内存与 CPU 基准测试
   npm test                  运行完整单元测试与并发压力测试`);

@@ -35,6 +35,10 @@ export default {
     attackThreshold: 3               // 60 秒内命中 3 次 WAF 拦截即自动临时封禁
   },
 
+  // 免费边缘函数可直接使用的 CIDR 组，无需付费平台 IP Group API 或运行时远程查询。
+  // block 组先于限流和 WAF 执行；allow 组绕过限流与 WAF。拒绝始终优先于放行。
+  ipGroups: [],
+
   // 同一请求只运行所选规则引擎；轻量规则适合 10ms CPU 免费 Worker 预算。
   waf: {
     enabled: true,

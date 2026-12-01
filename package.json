@@ -1,6 +1,6 @@
 {
   "name": "edgeaegis",
-  "version": "2026.11.1",
+  "version": "2026.12.1",
   "description": "Lightweight edge WAF and reverse proxy with an optional native SecLang engine for OWASP CRS.",
   "license": "Apache-2.0",
   "repository": {
@@ -47,6 +47,8 @@
   "exports": {
     ".": "./src/index.js",
     "./shield": "./src/shield.js",
+    "./ip-groups": "./src/ip-groups.js",
+    "./client-ip": "./src/client-ip.js",
     "./waf": "./src/waf.js",
     "./crs": "./src/crs-engine.js",
     "./crs/node": "./src/crs-node.js",
