@@ -24,6 +24,7 @@
     "rules/seclang-bundle.json",
     "rules/seclang-upstreams.json",
     "tools/.build/scr/seclang",
+    "tools/.build/src",
     "tools/build-error-pages.mjs",
     "tools/build-netlify.mjs",
     "tools/clean-build.mjs",
