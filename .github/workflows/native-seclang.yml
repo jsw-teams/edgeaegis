@@ -36,29 +36,83 @@ jobs:
     needs: verify
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+      base: ${{ steps.base.outputs.sha }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
       - run: npm install --no-package-lock --no-audit --no-fund
+      - id: base
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Validate upstream releases before replacing the checked-in bundle
         env:
           GH_TOKEN: ${{ github.token }}
         run: npm run rules:sync
+      - name: Advance the release version when the complete rule bundle changes
+        run: |
+          if ! git diff --quiet -- rules/seclang-upstreams.json rules/seclang-bundle.json; then
+            node tools/advance-release-version.mjs
+          fi
       - name: Re-run complete rule, runtime, and static-page checks
         run: npm test
       - name: Compile the Cloudflare CRS worker
         run: npm run build:crs:cloudflare
       - name: Verify patch formatting
         run: git diff --check
-      - name: Commit verified source updates
+      - id: diff
         run: |
+          if git diff --quiet -- package.json rules/seclang-upstreams.json rules/seclang-bundle.json; then
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: steps.diff.outputs.changed == 'true'
+        with:
+          name: verified-native-seclang-update
+          path: |
+            package.json
+            rules/seclang-upstreams.json
+            rules/seclang-bundle.json
+          retention-days: 1
+
+  publish:
+    needs: update
+    if: needs.update.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.update.outputs.base }}
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-native-seclang-update
+          path: ${{ runner.temp }}/native-seclang-update
+      - name: Commit only the verified full rules package
+        run: |
+          git fetch origin main
+          test "$(git rev-parse origin/main)" = "${{ needs.update.outputs.base }}"
+          cp "$RUNNER_TEMP/native-seclang-update/package.json" package.json
+          cp "$RUNNER_TEMP/native-seclang-update/rules/seclang-upstreams.json" rules/seclang-upstreams.json
+          cp "$RUNNER_TEMP/native-seclang-update/rules/seclang-bundle.json" rules/seclang-bundle.json
+          git diff --check
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add rules/seclang-upstreams.json rules/seclang-bundle.json
-          if ! git diff --cached --quiet; then
-            git commit -m 'chore(seclang): sync verified upstream source rules'
-            git push origin HEAD:main
-          fi
+          git add package.json rules/seclang-upstreams.json rules/seclang-bundle.json
+          test "$(git diff --cached --name-only | sort | tr '\n' ' ')" = 'package.json rules/seclang-bundle.json rules/seclang-upstreams.json '
+          git commit -m 'chore(seclang): sync verified upstream source rules'
+          git push origin HEAD:main
+      - name: Publish the verified release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run publish.yml --ref main
