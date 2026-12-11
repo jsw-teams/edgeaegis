@@ -1,6 +1,6 @@
 {
   "name": "edgeaegis",
-  "version": "2026.12.2",
+  "version": "2026.12.3",
   "description": "Edge firewall and reverse proxy with the complete native SecLang and OWASP CRS engine.",
   "license": "Apache-2.0",
   "repository": {
