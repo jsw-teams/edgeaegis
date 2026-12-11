@@ -107,19 +107,45 @@ async function readBoundedResponse(response, maxBytes, tryReserveBuffer, release
 /** Build a reusable native SecLang/OWASP CRS inspector from verified rules and WASM modules. */
 export async function createCrsWaf(
   bundle,
-  { pcre2Module, injectionModule, maxResponseBytes = 1024 * 1024 } = {},
+  {
+    pcre2Module,
+    injectionModule,
+    maxResponseBytes = 1024 * 1024,
+    allowedRequestContentTypes = [],
+  } = {},
 ) {
   await validateBundle(bundle);
   if (!pcre2Module || !injectionModule)
     throw new Error("PCRE2 and libinjection WebAssembly modules are required for CRS mode");
   if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 1024 || maxResponseBytes > 16 * 1024 * 1024)
     throw new RangeError("maxResponseBytes must be between 1 KiB and 16 MiB");
+  if (!Array.isArray(allowedRequestContentTypes) || allowedRequestContentTypes.length > 32 ||
+      allowedRequestContentTypes.some((type) => typeof type !== "string" ||
+        !/^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/i.test(type)))
+    throw new TypeError("allowedRequestContentTypes must contain up to 32 valid MIME types");
+
+  let source = bundle.source;
+  if (allowedRequestContentTypes.length) {
+    const setupInclude = "Include owasp-crs/setup.conf";
+    const setupEnd = source.indexOf("\n", source.indexOf(setupInclude));
+    const initialization = bundle.files["owasp-crs/rules/REQUEST-901-INITIALIZATION.conf"] || "";
+    const allowed = /setvar:'tx\.allowed_request_content_type=([^']+)'/.exec(initialization)?.[1];
+    if (!source.includes(setupInclude) || setupEnd < 0 || !allowed)
+      throw new Error("The verified CRS bundle has no request content-type policy to extend");
+    const values = new Set(allowed.match(/[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+/gi) || []);
+    const additions = allowedRequestContentTypes.map((type) => type.toLowerCase()).filter((type) => !values.has(type));
+    if (additions.length) {
+      const policy = allowed + additions.map((type) => ` |${type}|`).join("");
+      const extension = `SecAction "id:99000001,phase:1,pass,nolog,setvar:'tx.allowed_request_content_type=${policy}'"\n`;
+      source = source.slice(0, setupEnd + 1) + extension + source.slice(setupEnd + 1);
+    }
+  }
 
   const [regexBackend, detectors] = await Promise.all([
     createPCRE2Backend(pcre2Module),
     createInjectionDetectors(injectionModule),
   ]);
-  const program = compileSecLang(bundle.source, {
+  const program = compileSecLang(source, {
     strict: true,
     files: bundle.files,
     regexBackend,

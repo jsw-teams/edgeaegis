@@ -40,6 +40,17 @@ waf: {
 
 The CRS engine uses a checked-in source bundle and PCRE2/libinjection WASM modules. It validates the integrity of bundled upstream files and enforces a response inspection limit.
 
+If an API intentionally accepts a MIME type outside the CRS defaults, append only that type with `waf.crs.allowedRequestContentTypes`. The engine adds it to CRS's existing protocol policy before request rules run, so the upstream content-type rule remains active. For example, a DNS-over-HTTPS endpoint can allow `application/dns-message` without skipping CRS inspection.
+
+```js
+waf: {
+  engine: "crs",
+  crs: {
+    allowedRequestContentTypes: ["application/dns-message"],
+  },
+}
+```
+
 ```sh
 npm run build:crs:cloudflare
 npm run deploy

@@ -999,7 +999,7 @@ function values(selector, request, tx, phase, context = {}) {
       entries =
         phase >= 2 &&
         context.requestBodyAccess !== false &&
-        processor !== "MULTIPART"
+        ((processor !== "" && processor !== "MULTIPART") || context.forceBody)
           ? [
               [
                 "REQUEST_BODY",

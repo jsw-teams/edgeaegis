@@ -9,5 +9,6 @@ export function createEdgeCrsInspector(config) {
     pcre2Module: PCRE2,
     injectionModule: INJECTION,
     maxResponseBytes: config.waf?.crs?.maxResponseBytes,
+    allowedRequestContentTypes: config.waf?.crs?.allowedRequestContentTypes,
   });
 }

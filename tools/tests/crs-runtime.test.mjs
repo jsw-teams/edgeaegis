@@ -131,3 +131,21 @@ test("CRS keeps its full inspector on allowlisted paths and still evaluates busi
   assert.equal(response.headers.get("x-edgeaegis-rule"), "sensitive-query-credentials");
   assert.equal(inspected, 1);
 });
+
+test("CRS accepts a declared business MIME type without disabling its protocol rules", async (t) => {
+  const wafInspector = await createCrsWafFromFiles({
+    allowedRequestContentTypes: ["application/dns-message"],
+  });
+  t.after(() => wafInspector.dispose());
+  const bytes = Uint8Array.from([
+    0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x03, 0x77, 0x77, 0x77, 0x02, 0x71, 0x71, 0x03, 0x63, 0x6f, 0x6d,
+    0x00, 0x00, 0x01, 0x00, 0x01,
+  ]);
+  const request = new Request("https://site.example/connect/dquery", {
+    method: "POST",
+    headers: { "content-type": "application/dns-message" },
+    body: bytes,
+  });
+  assert.equal(wafInspector.inspect({ request, bodyBytes: bytes, clientIp: "192.0.2.20" }), null);
+});
