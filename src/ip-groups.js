@@ -1,4 +1,4 @@
-import ipaddr from "ipaddr.js";
+import { parseCidr as parseIpCidr, parseIp } from "./ip-address.js";
 
 const MAX_GROUPS = 32;
 const MAX_CIDRS = 512;
@@ -39,8 +39,8 @@ function parseCidr(input, groupId) {
     throw new TypeError(`IP group ${groupId} contains an empty CIDR`);
   const value = input.trim();
   try {
-    if (value.includes("/")) return ipaddr.parseCIDR(value);
-    const address = ipaddr.parse(value);
+    if (value.includes("/")) return parseIpCidr(value);
+    const address = parseIp(value);
     return [address, address.kind() === "ipv4" ? 32 : 128];
   } catch {
     throw new TypeError(`IP group ${groupId} contains an invalid IP address or CIDR: ${value}`);
@@ -112,7 +112,7 @@ export function compileIpGroups(groups = []) {
       if (typeof clientIp !== "string" || !clientIp) return null;
       let address;
       try {
-        address = ipaddr.parse(clientIp.trim());
+        address = parseIp(clientIp.trim());
       } catch {
         return null;
       }

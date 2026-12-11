@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { compileSecLang, executeSecLang } from "./seclang-helpers.js";
+import { parseBody, xmlValues } from "../../scr/seclang/body.js";
 
 const request = (query = "") => ({ url: `https://test/?${query}`, method: "GET", headers: {} });
 
@@ -114,6 +115,23 @@ test("JSON and XML processors provide real field values to rules", () => {
     }).blocked,
     true,
   );
+});
+
+test("first-party XML parsing supports safe XPath selectors and rejects DTDs or malformed markup", () => {
+  const parsed = parseBody(
+    '<root id="top"><q kind="attack">a&amp;b</q><q kind="safe"><![CDATA[text]]></q></root>',
+    new Headers({ "content-type": "application/xml" }),
+    "XML",
+  );
+  assert.deepEqual(xmlValues(parsed.xml!, "/root/q[1]"), [["0", "a&b"]]);
+  assert.deepEqual(xmlValues(parsed.xml!, "//q[@kind='safe']/text()"), [["0", "text"]]);
+  assert.deepEqual(xmlValues(parsed.xml!, "//@id"), [["0", "top"]]);
+  assert.throws(() => parseBody('<!DOCTYPE root [<!ENTITY x "attack">]><root>&x;</root>',
+    new Headers({ "content-type": "application/xml" }), "XML"), /DTD\/entities are disabled/);
+  assert.throws(() => parseBody("<root><q></root>",
+    new Headers({ "content-type": "application/xml" }), "XML"), /Invalid XML/);
+  assert.throws(() => parseBody("<root>bad & entity</root>",
+    new Headers({ "content-type": "application/xml" }), "XML"), /Invalid XML/);
 });
 
 test("multiMatch inspects input before a transformation removes the attack", () => {

@@ -6,7 +6,7 @@
  * 2. 边界检查 (URL 长度、Host 白名单、Content-Length 上限)
  * 3. 路由匹配 (O(1) 精确 Map -> 最长前缀) & 方法校验
  * 4. IP 令牌桶限流与临时封禁检查 (O(1) LRU)
- * 5. WAF 白名单 Fast-Path 短路 -> 轻量预编译 WAF 规则引擎
+ * 5. 限流白名单快速判断 -> 完整 CRS 或显式选择的本地规则引擎
  * 6. 分发至同运行时业务函数或流式反向代理，并附加安全响应头
  */
 import { RateLimiter } from "./lru.js";
@@ -16,7 +16,7 @@ import { createProxyHandler } from "./proxy.js";
 import { createErrorPageResponse, validateErrorPage } from "./error-pages.js";
 import { compileIpGroups } from "./ip-groups.js";
 
-const TEXT_BODY_RE = /^(?:application\/json|application\/x-www-form-urlencoded|text\/|application\/xml|application\/graphql)/i;
+const TEXT_BODY_RE = /^(?:application\/(?:json|[^;]+\+json|x-www-form-urlencoded|xml|graphql)|text\/|multipart\/form-data)(?:\s*;|$)/i;
 
 export function createShield(config = {}, runtime = {}) {
   const limits = {
@@ -42,10 +42,27 @@ export function createShield(config = {}, runtime = {}) {
   const publicHosts = new Set((config.publicHosts || []).map((h) => h.toLowerCase()));
   const rateLimiter = new RateLimiter(config.rateLimit || {});
   const ipGroups = compileIpGroups(config.ipGroups || []);
-  const waf = createWafEngine(config.waf || {});
-  const wafInspector = config.waf?.engine === "crs" ? runtime.wafInspector : null;
+  const crsEnabled = config.waf?.engine === "crs";
+  const customOnlyConfig = crsEnabled
+    ? {
+        ...(config.waf || {}),
+        rules: {
+          sqli: false,
+          xss: false,
+          pathTraversal: false,
+          cmdInjection: false,
+          ssrf: false,
+          sensitiveFiles: false,
+          badBots: false,
+        },
+      }
+    : config.waf || {};
+  const waf = createWafEngine(customOnlyConfig);
+  const wafInspector = crsEnabled ? runtime.wafInspector : null;
   if (config.waf?.engine === "crs" && typeof wafInspector?.inspect !== "function")
     throw new Error("CRS mode was requested, but this adapter did not load a CRS inspector");
+  if (config.waf?.engine === "crs" && config.waf.enabled === false)
+    throw new Error("CRS mode cannot be disabled in a production shield");
   const router = createRouter(config.routes || []);
   const proxy = createProxyHandler({
     timeoutMs: limits.upstreamTimeoutMs,
@@ -54,11 +71,36 @@ export function createShield(config = {}, runtime = {}) {
   const functions = runtime.functions || {};
   const securityHeaders = Object.entries(config.securityHeaders || {});
   const onEvent = typeof runtime.onEvent === "function" ? runtime.onEvent : null;
+  const eventEnvBindings = new Set();
+  for (const binding of runtime.eventEnvBindings || []) {
+    if (typeof binding !== "string" || !/^[A-Z][A-Z0-9_]{0,63}$/.test(binding)) {
+      throw new TypeError("eventEnvBindings must contain uppercase environment binding names");
+    }
+    eventEnvBindings.add(binding);
+  }
   const htmlErrors = { ...(config.errorPages || {}), ...(runtime.htmlErrors || {}) };
   for (const [name, page] of Object.entries(htmlErrors)) {
     if (!/^(?:4xx|5xx|403|404|[45]\d\d)$/.test(name))
       throw new Error(`Unsupported static error page key: ${name}`);
     validateErrorPage(page, name);
+  }
+
+  function emitEvent(event, requestContext) {
+    if (!onEvent) return;
+    try {
+      onEvent(event, requestContext);
+    } catch {
+      // Event subscribers are observational; failures must not affect a request.
+    }
+  }
+
+  function safeEventEnv(env) {
+    const selected = Object.create(null);
+    if (!env || !eventEnvBindings.size) return selected;
+    for (const name of eventEnvBindings) {
+      if (Object.hasOwn(env, name)) selected[name] = env[name];
+    }
+    return selected;
   }
 
   let activeRequests = 0;
@@ -74,6 +116,9 @@ export function createShield(config = {}, runtime = {}) {
   };
 
   function applySecurityHeaders(response, extraHeaders) {
+    // Do not wrap an upgraded connection. The platform-owned WebSocket must be
+    // returned as-is so its bidirectional stream remains attached.
+    if (response.status === 101) return response;
     if (!securityHeaders.length && !extraHeaders) return response;
     const headers = new Headers(response.headers);
     for (let i = 0; i < securityHeaders.length; i++) {
@@ -170,7 +215,8 @@ export function createShield(config = {}, runtime = {}) {
     }
   }
 
-  async function finalizeResponse(request, response, { clientIp, path, skipWaf }) {
+  async function finalizeResponse(request, response, { clientIp, path, skipWaf, requestContext }) {
+    if (response.status === 101) return response;
     if (!skipWaf && waf.enabled && wafInspector?.inspectResponse) {
       const hit = await wafInspector.inspectResponse({
         request,
@@ -189,16 +235,14 @@ export function createShield(config = {}, runtime = {}) {
       }
       if (hit) {
         stats.blockedWaf += 1;
-        if (onEvent) {
-          onEvent({
+        emitEvent({
             type: "waf_hit",
             mode: waf.mode,
             ip: clientIp,
             path,
             ruleId: hit.rule.id,
             target: hit.target,
-          });
-        }
+          }, requestContext);
         if (waf.mode === "block") {
           rateLimiter.recordAttack(clientIp);
           cancelBody(response.body);
@@ -207,14 +251,26 @@ export function createShield(config = {}, runtime = {}) {
       }
     }
     if (response.status >= 500 && response.status <= 599) {
+      emitEvent({ type: "upstream_error", ip: clientIp, path, status: response.status }, requestContext);
       cancelBody(response.body);
-      return makeErrorResponse(request, response.status, "upstream_error");
+      const safeStatus = response.status === 503 || response.status === 504 ? response.status : 502;
+      return makeErrorResponse(request, safeStatus, "upstream_error");
     }
     return applySecurityHeaders(response);
   }
 
   async function handle(request, ctx = {}) {
     stats.totalRequests += 1;
+    const requestContext = {
+      // Runtime secrets are not observable by event subscribers. Platforms
+      // may explicitly allowlist non-secret bindings such as a service binding.
+      env: safeEventEnv(ctx.env),
+      ctx: ctx.ctx,
+      rayId: ctx.rayId,
+      requestId: ctx.requestId,
+      method: request.method,
+      clientIp: ctx.clientIp || "",
+    };
 
     // 1. 高并发背压保护
     if (activeRequests >= limits.maxConcurrentRequests) {
@@ -268,28 +324,29 @@ export function createShield(config = {}, runtime = {}) {
       const ipGroupMatch = ipGroups.match(clientIp);
       if (ipGroupMatch?.action === "block") {
         stats.blockedIpGroups += 1;
-        onEvent?.({ type: "ip_group_block", ip: clientIp, path: url.pathname, groupId: ipGroupMatch.id });
+        emitEvent({ type: "ip_group_block", ip: clientIp, path: url.pathname, groupId: ipGroupMatch.id }, requestContext);
         return makeBlockedResponse(request, 403, "ip_group_blocked", `ip-group-${ipGroupMatch.id}`);
       }
 
       // 5. 限流与封禁检查
-      const allowlisted = ipGroupMatch?.action === "allow" || waf.isAllowlisted(url.pathname, clientIp);
-      if (!allowlisted) {
+      const rateLimitExempt = ipGroupMatch?.action === "allow" || waf.isAllowlisted(url.pathname, clientIp);
+      const skipWaf = !wafInspector && rateLimitExempt;
+      if (!rateLimitExempt) {
         const rate = rateLimiter.check(clientIp);
         if (!rate.allowed) {
           stats.blockedRateLimit += 1;
-          if (onEvent) onEvent({ type: "rate_limit", ip: clientIp, path: url.pathname, reason: rate.reason });
+          emitEvent({ type: "rate_limit", ip: clientIp, path: url.pathname, reason: rate.reason }, requestContext);
           return makeBlockedResponse(request, 429, rate.reason, "rate-limit", rate.retryAfter);
         }
       }
 
-      // 6. WAF 检测（仅在非白名单且启用时执行）
+      // 6. WAF 检测。完整 CRS 不受限流白名单影响。
       let bodyBytes;
-      if (!allowlisted && waf.enabled) {
+      if (!skipWaf && waf.enabled) {
         let bodyText = "";
         const hasBody = request.method !== "GET" && request.method !== "HEAD";
         const contentType = request.headers.get("content-type") || "";
-        if (hasBody && waf.inspectBody && TEXT_BODY_RE.test(contentType)) {
+        if (hasBody && waf.inspectBody && (wafInspector || TEXT_BODY_RE.test(contentType))) {
           const buffered = await readBoundedBody(request, limits.maxBodyBytes);
           if (buffered.error === "payload_too_large") {
             return makeErrorResponse(request, 413, "payload_too_large");
@@ -302,34 +359,55 @@ export function createShield(config = {}, runtime = {}) {
           }
           bodyBytes = buffered.bytes;
           releaseBodyReservation = buffered.release;
-          const sliceLen = Math.min(bodyBytes.byteLength, waf.maxInspectBodyBytes);
-          bodyText = new TextDecoder().decode(bodyBytes.subarray(0, sliceLen));
+          // CRS consumes the original bounded bytes so its JSON, XML, form, and
+          // multipart processors see the complete accepted body without an
+          // additional UTF-8 decode or the legacy 64 KiB light-engine cap.
+          if (!wafInspector) {
+            const sliceLen = Math.min(bodyBytes.byteLength, waf.maxInspectBodyBytes);
+            bodyText = new TextDecoder().decode(bodyBytes.subarray(0, sliceLen));
+          }
         }
 
-        const inspection = {
-          pathname: url.pathname,
-          search: url.search,
-          userAgent: request.headers.get("user-agent") || "",
-          bodyText,
-          bodyBytes,
-          request,
-          clientIp,
-          headers: Array.from(request.headers, ([name, value]) => name + ": " + value).join("\n")
-        };
-        const hit = wafInspector ? wafInspector.inspect(inspection) : waf.inspect(inspection);
+        const inspection = wafInspector
+          ? { request, bodyBytes, clientIp }
+          : {
+              pathname: url.pathname,
+              search: url.search,
+              userAgent: request.headers.get("user-agent") || "",
+              bodyText,
+              bodyBytes,
+              request,
+              clientIp,
+              headers: Array.from(request.headers, ([name, value]) => name + ": " + value).join("\n")
+            };
+        let hit = wafInspector ? wafInspector.inspect(inspection) : waf.inspect(inspection);
+        if (!hit && wafInspector && config.waf?.customRules?.length) {
+          const hasCustomBodyRules = config.waf.customRules.some((rule) => rule?.target === "body");
+          const hasCustomHeaderRules = config.waf.customRules.some((rule) => rule?.target === "headers");
+          const customBodyText = hasCustomBodyRules && bodyBytes
+            ? new TextDecoder().decode(bodyBytes.subarray(0, waf.maxInspectBodyBytes))
+            : "";
+          hit = waf.inspect({
+            pathname: url.pathname,
+            search: url.search,
+            userAgent: request.headers.get("user-agent") || "",
+            bodyText: customBodyText,
+            headers: hasCustomHeaderRules
+              ? Array.from(request.headers, ([name, value]) => name + ": " + value).join("\n")
+              : "",
+          });
+        }
 
         if (hit) {
           stats.blockedWaf += 1;
-          if (onEvent) {
-            onEvent({
+          emitEvent({
               type: "waf_hit",
               mode: waf.mode,
               ip: clientIp,
               path: url.pathname,
               ruleId: hit.rule.id,
-              target: hit.target
-            });
-          }
+              target: hit.target,
+            }, requestContext);
           if (waf.mode === "block") {
             rateLimiter.recordAttack(clientIp);
             return makeBlockedResponse(request, hit.status || 403, "waf_blocked", hit.rule.id);
@@ -346,23 +424,30 @@ export function createShield(config = {}, runtime = {}) {
           return makeErrorResponse(request, 500, "function_not_found");
         }
         const functionRequest = bodyBytes === undefined ? request : new Request(request, { body: bodyBytes });
-        const res = await fn(functionRequest, { url, clientIp, stats, env: ctx.env || {} });
-        return finalizeResponse(request, res, { clientIp, path: url.pathname, skipWaf: allowlisted });
+        const res = await fn(functionRequest, {
+          url,
+          clientIp,
+          stats,
+          env: ctx.env || {},
+          ctx: ctx.ctx,
+          rayId: ctx.rayId,
+          requestId: ctx.requestId,
+          method: request.method,
+        });
+        return finalizeResponse(request, res, { clientIp, path: url.pathname, skipWaf, requestContext });
       }
 
       stats.proxied += 1;
       const proxiedRes = await proxy(request, url, route, bodyBytes);
-      return finalizeResponse(request, proxiedRes, { clientIp, path: url.pathname, skipWaf: allowlisted });
+      return finalizeResponse(request, proxiedRes, { clientIp, path: url.pathname, skipWaf, requestContext });
     } catch (error) {
-      try {
-        onEvent?.({
-          type: "internal_error",
-          path: new URL(request.url).pathname,
-          errorName: error instanceof Error ? error.name : "UnknownError",
-        });
-      } catch {
-        // Event subscribers are observational; preserve the sanitized 500 response if logging fails.
-      }
+      let path = "/";
+      try { path = new URL(request.url).pathname; } catch { /* Keep the safe fallback path. */ }
+      emitEvent({
+        type: "internal_error",
+        path,
+        errorName: error instanceof Error ? error.name : "UnknownError",
+      }, requestContext);
       return makeErrorResponse(request, 500, "internal_error");
     } finally {
       releaseBodyReservation();

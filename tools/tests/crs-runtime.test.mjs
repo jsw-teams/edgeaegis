@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createShield } from "../../src/shield.js";
 import { createCrsWafFromFiles } from "../../src/crs-node.js";
 
-test("the v2 shield can opt into the verified full OWASP CRS engine", async (t) => {
+test("the v2 shield executes the verified full OWASP CRS engine", async (t) => {
   const wafInspector = await createCrsWafFromFiles();
   t.after(() => wafInspector.dispose());
 
@@ -99,4 +99,35 @@ test("CRS response inspection honors and releases the shared buffer budget", asy
   });
   assert.equal(normal, null);
   assert.equal(bufferedBytes, 500);
+});
+
+test("CRS keeps its full inspector on allowlisted paths and still evaluates business custom rules", async () => {
+  let inspected = 0;
+  const shield = createShield({
+    rateLimit: { enabled: false },
+    waf: {
+      engine: "crs",
+      enabled: true,
+      mode: "block",
+      inspectBody: true,
+      allowPaths: ["/health"],
+      customRules: [{
+        id: "sensitive-query-credentials",
+        target: "query",
+        pattern: /[?&](?:api_key|access_token)(?:=|&|$)/i,
+      }],
+    },
+    routes: [{ pattern: "/*", target: "function:health", methods: ["GET"] }],
+  }, {
+    functions: { health: async () => Response.json({ ok: true }) },
+    wafInspector: {
+      inspect: () => { inspected++; return null; },
+      inspectResponse: async () => null,
+    },
+  });
+
+  const response = await shield.handle(new Request("https://site.example/health?api_key=private"));
+  assert.equal(response.status, 403);
+  assert.equal(response.headers.get("x-edgeaegis-rule"), "sensitive-query-credentials");
+  assert.equal(inspected, 1);
 });

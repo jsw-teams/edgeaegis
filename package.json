@@ -1,7 +1,7 @@
 {
   "name": "edgeaegis",
-  "version": "2026.12.1",
-  "description": "Lightweight edge WAF and reverse proxy with an optional native SecLang engine for OWASP CRS.",
+  "version": "2026.12.2",
+  "description": "Edge firewall and reverse proxy with the complete native SecLang and OWASP CRS engine.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -12,7 +12,7 @@
   },
   "type": "module",
   "engines": {
-    "node": ">=18.18.0"
+    "node": ">=20.19.0"
   },
   "bin": {
     "edgeaegis": "src/cli.js"
@@ -25,6 +25,7 @@
     "rules/seclang-upstreams.json",
     "tools/.build/scr/seclang",
     "tools/build-error-pages.mjs",
+    "tools/build-netlify.mjs",
     "tools/clean-build.mjs",
     "tools/copy-seclang-assets.mjs",
     "tools/fetch-with-retry.mjs",
@@ -33,7 +34,6 @@
     "tsconfig.json",
     "tsconfig.build.json",
     "functions",
-    "wrangler-crs.jsonc",
     "wrangler.jsonc",
     "netlify.toml",
     "vercel.json",
@@ -47,10 +47,16 @@
   "exports": {
     ".": "./src/index.js",
     "./shield": "./src/shield.js",
+    "./error-pages": "./src/error-pages.js",
+    "./tools/build-error-pages": "./tools/build-error-pages.mjs",
+    "./tools/build-netlify": "./tools/build-netlify.mjs",
     "./ip-groups": "./src/ip-groups.js",
     "./client-ip": "./src/client-ip.js",
     "./waf": "./src/waf.js",
     "./crs": "./src/crs-engine.js",
+    "./crs/edge": "./src/crs-edge.js",
+    "./wasm/pcre2": "./scr/seclang/vendor/pcre2.wasm",
+    "./wasm/libinjection": "./scr/seclang/vendor/libinjection.wasm",
     "./crs/node": "./src/crs-node.js",
     "./server": "./src/server.js",
     "./adapters/cloudflare": "./src/adapters/cloudflare.js",
@@ -64,9 +70,10 @@
     "init": "node src/cli.js init",
     "build": "node src/cli.js build",
     "build:cloudflare": "node src/cli.js build cloudflare",
-    "build:crs:cloudflare": "wrangler deploy --dry-run --config wrangler-crs.jsonc --outdir dist/crs-cloudflare",
+    "build:crs:cloudflare": "wrangler deploy --dry-run --config wrangler.jsonc --outdir dist/crs-cloudflare",
+    "deploy": "npm run build:crs && wrangler deploy --config wrangler.jsonc",
     "build:vercel": "node src/cli.js build vercel",
-    "build:netlify": "node src/cli.js build netlify",
+    "build:netlify": "node tools/build-netlify.mjs",
     "build:edgeone": "node src/cli.js build edgeone",
     "build:esa": "node src/cli.js build esa",
     "doctor": "node src/cli.js doctor",
@@ -78,16 +85,12 @@
     "test:workerd": "node --import ./node_modules/tsx/dist/loader.mjs --test tools/tests/seclang-workerd.test.ts",
     "test:crs": "npm run test:seclang && node --test tools/tests/crs-runtime.test.mjs && npm run test:workerd && node tools/verify-full-crs.mjs",
     "rules:sync": "node tools/sync-native-seclang.mjs",
-    "test": "npm run test:light && npm run build:crs && npm run test:crs"
-  },
-  "dependencies": {
-    "@noble/hashes": "^2.4.0",
-    "@xmldom/xmldom": "^0.9.12",
-    "ipaddr.js": "^2.5.0",
-    "xpath": "^0.0.35"
+    "audit:runtime": "node tools/audit-runtime-dependencies.mjs",
+    "test": "npm run audit:runtime && npm run build:crs && npm run test:light && npm run test:crs"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
+    "esbuild": "^0.28.2",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "wrangler": "^4.169.0"

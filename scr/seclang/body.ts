@@ -1,5 +1,4 @@
-import { DOMParser } from "@xmldom/xmldom";
-import xpath from "xpath";
+import { parseXmlDocument, selectXml, type XmlDocument } from "./xml.js";
 import { formEntries, fromOctets, utf8Bytes } from "./bytes.js";
 import { jsonArguments } from "./json.js";
 
@@ -23,7 +22,7 @@ export function parseBody(
   const args: [string, string][] = [];
   const files: { name: string; filename: string; size: number }[] = [];
   const partHeaders: [string, string][] = [];
-  let xml: ReturnType<DOMParser["parseFromString"]> | undefined;
+  let xml: XmlDocument | undefined;
   if ((bytes?.length ?? new TextEncoder().encode(body).length) > maxBodyBytes)
     throw new Error("SecLang body limit exceeded");
   const binary = bytes ? fromOctets(bytes) : utf8Bytes(body);
@@ -39,11 +38,7 @@ export function parseBody(
   }
   if (processor === "XML" && body) {
     if (/<!DOCTYPE|<!ENTITY/i.test(body)) throw new Error("XML DTD/entities are disabled");
-    xml = new DOMParser({
-      onError: (_level, message) => {
-        throw new Error(`Invalid XML: ${message}`);
-      },
-    }).parseFromString(body, "application/xml");
+    xml = parseXmlDocument(body);
   }
   if (processor === "MULTIPART" && binary) {
     body = binary;
@@ -106,12 +101,11 @@ export function xmlValues(
   document: NonNullable<ReturnType<typeof parseBody>["xml"]>,
   expression: string,
 ): [string, string][] {
-  const result = xpath.select(expression, document as unknown as Node);
-  if (!Array.isArray(result)) return [[expression, String(result)]];
+  const result = selectXml(expression, document);
   return result.map((value, index) => [
     String(index),
     typeof value === "object" && value !== null
-      ? ((value as Node).textContent ?? "")
+      ? (value.textContent ?? "")
       : String(value),
   ]);
 }

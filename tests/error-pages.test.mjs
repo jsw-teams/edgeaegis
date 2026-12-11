@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createShield } from "../src/shield.js";
-import { createErrorPageResponse, wantsHtml } from "../src/error-pages.js";
+import { createErrorPageResponse, selectErrorLocale, wantsHtml } from "../src/error-pages.js";
 import { buildErrorPages } from "../tools/build-error-pages.mjs";
 
 const customPages = {
@@ -57,6 +57,33 @@ test("default HTML error pages use readable titles and metadata without decorati
     assert.doesNotMatch(html, /\u00b7/);
     if (status === 403) assert.match(html, /HTTP 403 Rule rule-42/);
   }
+});
+
+test("browser language selects a supported error translation with English as the safe default", async () => {
+  assert.equal(selectErrorLocale("fr-CA,ja;q=0.8,en;q=0.7"), "ja");
+  assert.equal(selectErrorLocale("zh-Hant-TW,zh;q=0.8,en;q=0.7"), "zh-TW");
+  assert.equal(selectErrorLocale("zh-CN,zh;q=0.9,en;q=0.8"), "zh-CN");
+  assert.equal(selectErrorLocale("ko-KR"), "ko");
+  assert.equal(selectErrorLocale("fr-FR, *;q=0.5"), "en");
+
+  const english = createErrorPageResponse(
+    new Request("https://site.example/missing", { headers: { accept: "text/html" } }),
+    404,
+    "route_not_found",
+  );
+  const englishHtml = await english.text();
+  assert.match(englishHtml, /<html lang="en">/);
+  assert.match(englishHtml, /<h1>Page not found<\/h1>/);
+  assert.equal(english.headers.get("vary"), "Accept, Accept-Language");
+
+  const chinese = createErrorPageResponse(
+    new Request("https://site.example/missing", { headers: { accept: "text/html", "accept-language": "zh-CN, en;q=0.8" } }),
+    404,
+    "route_not_found",
+  );
+  const chineseHtml = await chinese.text();
+  assert.match(chineseHtml, /<html lang="zh-CN">/);
+  assert.match(chineseHtml, /<h1>找不到这个页面<\/h1>/);
 });
 
 test("WAF, route-not-found, overload, and upstream failures use their custom static pages", async () => {
@@ -131,13 +158,27 @@ test("validates custom pages before serving and emits standalone static HTML fil
   const directory = await mkdtemp(join(tmpdir(), "edgeaegis-errors-"));
   try {
     const output = await buildErrorPages(directory);
-    assert.deepEqual(output.map(({ page }) => page), ["403", "404", "5xx"]);
-    for (const name of ["403", "404", "5xx"]) {
+    assert.deepEqual(output.map(({ page }) => page), ["4xx", "403", "404", "5xx"]);
+    for (const name of ["4xx", "403", "404", "5xx"]) {
       const html = await readFile(join(directory, `${name}.html`), "utf8");
       assert.match(html, /<html\b/i);
-      assert.doesNotMatch(html, /\{\{(?:status|errorCode|ruleId)\}\}/);
+      assert.doesNotMatch(html, /\{\{(?:errorCode|ruleId)\}\}/);
+      assert.doesNotMatch(html, /\{\{(?:status|locale|heading|message|action|errorCode|ruleId|errorLabel|ruleLabel)\}\}/);
       assert.doesNotMatch(html, /\u00b7/);
     }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("can emit language-neutral templates for an edge adapter to localize per request", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "edgeaegis-error-templates-"));
+  try {
+    await buildErrorPages(directory, {}, { template: true });
+    const html = await readFile(join(directory, "403.html"), "utf8");
+    assert.match(html, /<html lang="\{\{locale\}\}">/);
+    assert.match(html, /\{\{heading\}\}/);
+    assert.match(html, /\{\{ruleId\}\}/);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

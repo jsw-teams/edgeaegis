@@ -1,5 +1,0 @@
-{
-  "name": "edgeaegis-crs",
-  "main": "src/adapters/cloudflare-crs.js",
-  "compatibility_date": "2026-10-01"
-}

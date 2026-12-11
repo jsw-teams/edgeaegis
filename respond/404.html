@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="{{locale}}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -18,9 +18,9 @@
 <body>
   <main class="card">
     <span class="badge">HTTP 404</span>
-    <h1>找不到这个页面</h1>
-    <p>链接可能已更改或输入有误。</p>
-    <a href="/">返回首页</a>
+    <h1>{{heading}}</h1>
+    <p>{{message}}</p>
+    <a href="/">{{action}}</a>
   </main>
 </body>
 </html>

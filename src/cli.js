@@ -71,27 +71,15 @@ async function runBuild(platform = "cloudflare") {
   if (!supportedClientIpPlatforms.includes(platform))
     throw new Error(`Unsupported platform "${platform}". Choose: ${supportedClientIpPlatforms.join(", ")}`);
   const config = await loadUserConfig();
-  if (config.waf?.engine === "crs")
-    throw new Error("The generic build uses the lightweight adapter; use wrangler-crs.jsonc and npm run build:crs:cloudflare for Cloudflare CRS builds");
   const outDir = resolve(process.cwd(), "dist", platform);
   await mkdir(outDir, { recursive: true });
   const htmlErrors = { ...(await loadHtmlErrors()), ...(config.errorPages || {}) };
   const { buildErrorPages } = await import("../tools/build-error-pages.mjs");
   const generatedPages = await buildErrorPages(resolve(outDir, "errors"), htmlErrors);
-  const entry = `import config from "../../aegis.config.js";
-import health from "../../functions/health.js";
-import { createShield } from "../../src/shield.js";
-import { getTrustedClientIp } from "../../src/client-ip.js";
-
-const htmlErrors = ${JSON.stringify(htmlErrors)};
-const shield = createShield(config, { functions: { health }, htmlErrors });
-
-export default {
-  async fetch(request, env, ctx) {
-    return shield.handle(request, { env, ctx, clientIp: getTrustedClientIp(request, ${JSON.stringify(platform)}) });
-  }
-};
-`;
+  const adapter = platform === "cloudflare" || platform === "vercel" || platform === "netlify"
+    ? platform
+    : "generic-edge";
+  const entry = `export { default } from "../../src/adapters/${adapter}.js";\n`;
   const outFile = resolve(outDir, "worker.js");
   await writeFile(outFile, entry, "utf8");
   console.log(`构建完成：dist/${platform}/worker.js；静态错误页 ${generatedPages.map(({ page }) => page).join(", ")}`);

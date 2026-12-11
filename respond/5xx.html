@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="{{locale}}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>EdgeAegis HTTP 500</title>
+  <title>EdgeAegis HTTP {{status}}</title>
   <style>
     *{box-sizing:border-box}
     body{margin:0;min-height:100vh;display:grid;place-items:center;background:#fafaf9;color:#18181b;font:15px/1.6 system-ui,-apple-system,sans-serif;padding:24px}
@@ -16,8 +16,8 @@
 <body>
   <main class="card">
     <span class="badge">HTTP {{status}}</span>
-    <h1>服务暂时无法完成此请求</h1>
-    <p>请稍后重试。</p>
+    <h1>{{heading}}</h1>
+    <p>{{message}}</p>
   </main>
 </body>
 </html>

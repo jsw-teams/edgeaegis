@@ -44,6 +44,14 @@ export class CircuitBreaker {
   }
 }
 
+function isWebSocketUpgrade(request) {
+  if (request.method.toUpperCase() !== "GET" ||
+      (request.headers.get("upgrade") || "").trim().toLowerCase() !== "websocket") return false;
+  return (request.headers.get("connection") || "")
+    .split(",")
+    .some((token) => token.trim().toLowerCase() === "upgrade");
+}
+
 export function createProxyHandler({ timeoutMs = 10000, fetchImpl = globalThis.fetch } = {}) {
   const breakers = new Map();
 
@@ -59,6 +67,7 @@ export function createProxyHandler({ timeoutMs = 10000, fetchImpl = globalThis.f
   return async function forwardRequest(request, url, route, bodyBytes) {
     const targetBase = new URL(route.target);
     const breaker = getBreaker(targetBase.origin);
+    const websocketUpgrade = isWebSocketUpgrade(request);
 
     if (breaker.isOpen()) {
       return Response.json(
@@ -77,10 +86,14 @@ export function createProxyHandler({ timeoutMs = 10000, fetchImpl = globalThis.f
     const headers = new Headers();
     request.headers.forEach((value, key) => {
       const lower = key.toLowerCase();
-      if (!HOP_BY_HOP.has(lower)) {
+      if (!HOP_BY_HOP.has(lower) || (websocketUpgrade && (lower === "connection" || lower === "upgrade"))) {
         headers.append(key, value);
       }
     });
+    if (websocketUpgrade) {
+      headers.set("connection", "Upgrade");
+      headers.set("upgrade", "websocket");
+    }
     if (route.preserveHost) {
       headers.set("host", url.host);
     }
@@ -105,6 +118,10 @@ export function createProxyHandler({ timeoutMs = 10000, fetchImpl = globalThis.f
 
       const upstreamRes = await fetchImpl(targetUrl.toString(), init);
       breaker.recordSuccess();
+
+      // A 101 response owns a live WebSocket endpoint. Reconstructing it as a
+      // regular Response drops the socket (and is invalid in standard Fetch).
+      if (upstreamRes.status === 101) return upstreamRes;
 
       // 构造轻量响应头并直接透传 ReadableStream，零内存缓冲
       const resHeaders = new Headers();

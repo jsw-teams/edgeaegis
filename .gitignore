@@ -2,5 +2,6 @@ node_modules/
 dist/
 tools/.build/
 tools/.cache/
+netlify/edge-functions/
 *.log
 .DS_Store

@@ -1,4 +1,4 @@
-import ipaddr from "ipaddr.js";
+import { parseIp } from "./ip-address.js";
 
 const CLIENT_IP_HEADERS = Object.freeze({
   cloudflare: "cf-connecting-ip",
@@ -19,7 +19,7 @@ export function getTrustedClientIp(request, platform) {
   // visitor address first; no generic x-forwarded-for/x-real-ip fallback is used.
   const candidate = platform === "vercel" ? raw.split(",", 1)[0].trim() : raw.trim();
   try {
-    const address = ipaddr.parse(candidate);
+    const address = parseIp(candidate);
     return address.kind() === "ipv6" && address.isIPv4MappedAddress()
       ? address.toIPv4Address().toString()
       : address.toString();

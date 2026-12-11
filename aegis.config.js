@@ -36,30 +36,18 @@ export default {
   },
 
   // 免费边缘函数可直接使用的 CIDR 组，无需付费平台 IP Group API 或运行时远程查询。
-  // block 组先于限流和 WAF 执行；allow 组绕过限流与 WAF。拒绝始终优先于放行。
+  // block 组先于限流和 WAF 执行；allow 组仅跳过限流。拒绝始终优先于放行。
   ipGroups: [],
 
-  // 同一请求只运行所选规则引擎；轻量规则适合 10ms CPU 免费 Worker 预算。
+  // 所有生产适配器都必须加载完整 SecLang/OWASP CRS 检查器。
   waf: {
     enabled: true,
     mode: "block",                   // "block"（拦截并返回403）| "monitor"（仅记录放行）
-    // 可选：设为 "crs" 启用完整 SecLang/OWASP CRS（需安装依赖并构建 native 引擎）
-    // engine: "crs",
-    // crs: { maxResponseBytes: 1024 * 1024 },
-    inspectBody: true,               // 是否检测 JSON/表单请求体
-    maxInspectBodyBytes: 65536,      // 仅扫描前 64KB 请求体，避免大文本拖慢 CPU
-    rules: {
-      sqli: true,                    // SQL 注入防护
-      xss: true,                     // XSS 跨站脚本防护
-      pathTraversal: true,           // 目录穿越 (../) 防护
-      cmdInjection: true,            // 系统命令注入防护
-      ssrf: true,                    // 内网地址/云元数据 SSRF 防护
-      sensitiveFiles: true,          // .env / .git / wp-config 等敏感探测拦截
-      badBots: true                  // 常见恶意扫描器 UA 拦截
-    },
-    // 白名单路径（命中直接 Fast-Path 放行，跳过 WAF 扫描）
-    allowPaths: ["/health", "/robots.txt", "/favicon.ico"],
-    // 白名单 IP（支持精确 IP）
+    engine: "crs",
+    crs: { maxResponseBytes: 1024 * 1024 },
+    inspectBody: true,
+    // 规则完整运行在允许的请求体内；超过 maxBodyBytes 的请求直接返回 413。
+    allowPaths: [],
     allowIps: [],
     // 自定义扩展规则（小白也能 3 行写规则）
     customRules: [

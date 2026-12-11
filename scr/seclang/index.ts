@@ -5,7 +5,7 @@
  * Data is a Request-like object or real Web Request; no I/O occurs while executing.
  */
 
-import ipaddr from "ipaddr.js";
+import { isIpInCidr, parseCidr, parseIp } from "../../src/ip-address.js";
 import { bodyProcessor, parseBody, xmlValues } from "./body.js";
 import { asciiLower, formEntries, fromOctets, octets, utf8Bytes } from "./bytes.js";
 import type { InjectionDetectors } from "./libinjection.js";
@@ -315,8 +315,8 @@ function compileOperator(text, phraseFiles, regexBackend, detectors, fileName) {
       .filter(Boolean)
       .map((value) =>
         value.includes("/")
-          ? ipaddr.parseCIDR(value)
-          : [ipaddr.parse(value), ipaddr.parse(value).kind() === "ipv4" ? 32 : 128],
+          ? parseCidr(value)
+          : [parseIp(value), parseIp(value).kind() === "ipv4" ? 32 : 128],
       );
   const loweredPhrases = phrases?.map((phrase) => asciiLower(utf8Bytes(phrase)));
   const phraseMatcher =
@@ -999,7 +999,7 @@ function values(selector, request, tx, phase, context = {}) {
       entries =
         phase >= 2 &&
         context.requestBodyAccess !== false &&
-        ((processor !== "" && processor !== "MULTIPART") || context.forceBody)
+        processor !== "MULTIPART"
           ? [
               [
                 "REQUEST_BODY",
@@ -1171,10 +1171,8 @@ function compares(value, condition, tx, context) {
     case "ipmatchfromfile":
     case "ipmatch": {
       try {
-        const address = ipaddr.parse(value);
-        return condition.networks.some(
-          ([network, bits]) => network.kind() === address.kind() && address.match(network, bits),
-        );
+        const address = parseIp(value);
+        return condition.networks.some(([network, bits]) => isIpInCidr(address, network, bits));
       } catch {
         return false;
       }

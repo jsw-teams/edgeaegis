@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="{{locale}}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -17,9 +17,9 @@
 <body>
   <main class="card">
     <span class="badge">HTTP 403</span>
-    <h1>请求已被 EdgeAegis 边缘防火墙拦截</h1>
-    <p>当前请求触发了安全防护规则。如需放行，请联系站点管理员并将下方规则编号添加到白名单。</p>
-    <div class="meta">Rule ID: {{ruleId}}</div>
+    <h1>{{heading}}</h1>
+    <p>{{message}}</p>
+    <div class="meta">{{ruleLabel}}: {{ruleId}}</div>
   </main>
 </body>
 </html>
