@@ -5,6 +5,14 @@ const to = new URL(".build/scr/seclang/vendor/", import.meta.url);
 await mkdir(to, { recursive: true });
 for (const file of await readdir(from)) await copyFile(new URL(file, from), new URL(file, to));
 
+// Ship the runtime JS beside its TypeScript sources so Git dependencies and
+// edge builds do not rely on ignored prepare-time output under tools/.build.
+const runtimeFrom = new URL(".build/scr/seclang/", import.meta.url);
+const runtimeTo = new URL("../scr/seclang/", import.meta.url);
+for (const file of await readdir(runtimeFrom)) {
+  if (file.endsWith(".js")) await copyFile(new URL(file, runtimeFrom), new URL(file, runtimeTo));
+}
+
 // SecLang uses the same first-party address parser as the runtime WAF modules.
 // The TS compiler leaves imported JavaScript in place, so copy it into the
 // temporary build tree used by the CRS test/runtime harness.

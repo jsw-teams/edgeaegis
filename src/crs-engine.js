@@ -1,7 +1,7 @@
-import { compileSecLang, executeSecLang } from "../tools/.build/scr/seclang/index.js";
-import { parseSecLangSyntax } from "../tools/.build/scr/seclang/syntax.js";
-import { createInjectionDetectors } from "../tools/.build/scr/seclang/libinjection.js";
-import { createPCRE2Backend } from "../tools/.build/scr/seclang/pcre2.js";
+import { compileSecLang, executeSecLang } from "../scr/seclang/index.js";
+import { parseSecLangSyntax } from "../scr/seclang/syntax.js";
+import { createInjectionDetectors } from "../scr/seclang/libinjection.js";
+import { createPCRE2Backend } from "../scr/seclang/pcre2.js";
 
 const encoder = new TextEncoder();
 const BINARY_RESPONSE_TYPE = /^(?:image|video|audio|font)\//i;
