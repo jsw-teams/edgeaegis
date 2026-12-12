@@ -94,7 +94,7 @@
     "esbuild": "^0.28.2",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
-    "wrangler": "^4.169.0"
+    "wrangler": "^4.172.0"
   },
   "keywords": [
     "waf",
