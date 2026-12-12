@@ -1,8 +1,23 @@
 import { compileSecLang, executeSecLang } from "../tools/.build/scr/seclang/index.js";
+import { parseSecLangSyntax } from "../tools/.build/scr/seclang/syntax.js";
 import { createInjectionDetectors } from "../tools/.build/scr/seclang/libinjection.js";
 import { createPCRE2Backend } from "../tools/.build/scr/seclang/pcre2.js";
 
 const encoder = new TextEncoder();
+const BINARY_RESPONSE_TYPE = /^(?:image|video|audio|font)\//i;
+const BINARY_APPLICATION_TYPES = new Set([
+  "application/octet-stream", "application/pdf", "application/zip", "application/gzip",
+  "application/x-gzip", "application/x-7z-compressed", "application/x-rar-compressed",
+  "application/wasm", "application/dns-message", "application/vnd.ms-fontobject",
+  "application/ogg", "application/mp4", "application/protobuf", "application/x-protobuf",
+  "application/x-tar", "application/epub+zip"
+]);
+
+function isBinaryResponse(response) {
+  const contentType = (response.headers.get("content-type") || "").split(";", 1)[0].trim().toLowerCase();
+  return BINARY_RESPONSE_TYPE.test(contentType) || BINARY_APPLICATION_TYPES.has(contentType) ||
+    (contentType.startsWith("application/vnd.") && !contentType.endsWith("+json") && !contentType.endsWith("+xml"));
+}
 
 async function validateBundle(bundle) {
   if (
@@ -18,11 +33,36 @@ async function validateBundle(bundle) {
   const entries = Object.entries(bundle.files);
   if (entries.length > 4096) throw new Error("SecLang bundle file count exceeds limit");
   let size = 0;
+  size += encoder.encode(bundle.source).byteLength;
   for (const [path, text] of entries) {
     if (typeof text !== "string" || path.startsWith("/") || path.split("/").includes(".."))
       throw new Error("Invalid SecLang bundle file");
     size += encoder.encode(text).byteLength;
     if (size > 16 * 1024 * 1024) throw new Error("SecLang bundle exceeds 16 MiB");
+  }
+
+  if (bundle.ast !== undefined && (!Array.isArray(bundle.ast) || bundle.ast.length > 100000 ||
+      bundle.ast.some((stmt) => !stmt || typeof stmt.directive !== "string" ||
+        !Array.isArray(stmt.args) || stmt.args.some((arg) => typeof arg !== "string") ||
+        !Number.isSafeInteger(stmt.line) || stmt.line < 1 || typeof stmt.file !== "string"))) {
+    throw new Error("Invalid precompiled SecLang AST");
+  }
+
+  if (bundle.integrity !== undefined) {
+    if (bundle.integrity?.algorithm !== "sha256" || !/^[a-f0-9]{64}$/.test(bundle.integrity.digest || ""))
+      throw new Error("Invalid SecLang bundle integrity metadata");
+    const payload = JSON.stringify({
+      version: bundle.version,
+      format: bundle.format,
+      source: bundle.source,
+      files: bundle.files,
+      upstreams: bundle.upstreams ?? [],
+      ...(bundle.ast === undefined ? {} : { ast: bundle.ast }),
+    });
+    const digest = await globalThis.crypto.subtle.digest("SHA-256", encoder.encode(payload));
+    const actual = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    if (actual !== bundle.integrity.digest) throw new Error("SecLang bundle integrity mismatch");
+    return;
   }
 
   for (const upstream of bundle.upstreams ?? []) {
@@ -52,16 +92,17 @@ function ruleHit(result, target) {
   };
 }
 
-async function readBoundedResponse(response, maxBytes, tryReserveBuffer, releaseBuffer) {
+async function readBoundedResponse(response, maxBytes, tryReserveBuffer, releaseBuffer, overflowPolicy) {
   if (!response.body) return { kind: "ok", bytes: new Uint8Array(), release: () => {} };
   const length = Number(response.headers.get("content-length"));
-  if (Number.isFinite(length) && length > maxBytes) return { kind: "too_large" };
+  if (Number.isFinite(length) && length > maxBytes && overflowPolicy !== "truncate") return { kind: "too_large" };
 
   const reader = response.body.getReader();
   const chunks = [];
   let size = 0;
   let reservation = 0;
   let retained = false;
+  let truncated = false;
   const release = () => {
     if (reservation > 0) {
       releaseBuffer(reservation);
@@ -72,19 +113,26 @@ async function readBoundedResponse(response, maxBytes, tryReserveBuffer, release
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
+      let chunk = value;
       if (size + value.byteLength > maxBytes) {
+        if (overflowPolicy !== "truncate") {
+          void reader.cancel().catch(() => {});
+          return { kind: "too_large" };
+        }
+        chunk = value.subarray(0, Math.max(0, maxBytes - size));
+        truncated = true;
         void reader.cancel().catch(() => {});
-        return { kind: "too_large" };
       }
       // Include buffered chunks, the contiguous copy and the unread tee branch.
-      const extra = value.byteLength * 3;
+      const extra = chunk.byteLength * 3;
       if (!tryReserveBuffer(extra)) {
         void reader.cancel().catch(() => {});
         return { kind: "buffer_capacity" };
       }
       reservation += extra;
-      size += value.byteLength;
-      chunks.push(value);
+      size += chunk.byteLength;
+      if (chunk.byteLength) chunks.push(chunk);
+      if (chunk !== value) break;
     }
 
     const body = new Uint8Array(size);
@@ -97,7 +145,7 @@ async function readBoundedResponse(response, maxBytes, tryReserveBuffer, release
     releaseBuffer(size);
     reservation -= size;
     retained = true;
-    return { kind: "ok", bytes: body, release };
+    return { kind: "ok", bytes: body, release, truncated };
   } finally {
     reader.releaseLock();
     if (!retained) release();
@@ -111,6 +159,7 @@ export async function createCrsWaf(
     pcre2Module,
     injectionModule,
     maxResponseBytes = 1024 * 1024,
+    responseTooLarge = "reject",
     allowedRequestContentTypes = [],
   } = {},
 ) {
@@ -119,12 +168,15 @@ export async function createCrsWaf(
     throw new Error("PCRE2 and libinjection WebAssembly modules are required for CRS mode");
   if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 1024 || maxResponseBytes > 16 * 1024 * 1024)
     throw new RangeError("maxResponseBytes must be between 1 KiB and 16 MiB");
+  if (responseTooLarge !== "reject" && responseTooLarge !== "truncate")
+    throw new TypeError('responseTooLarge must be "reject" or "truncate"');
   if (!Array.isArray(allowedRequestContentTypes) || allowedRequestContentTypes.length > 32 ||
       allowedRequestContentTypes.some((type) => typeof type !== "string" ||
         !/^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/i.test(type)))
     throw new TypeError("allowedRequestContentTypes must contain up to 32 valid MIME types");
 
   let source = bundle.source;
+  let precompiledStatements = bundle.ast;
   if (allowedRequestContentTypes.length) {
     const setupInclude = "Include owasp-crs/setup.conf";
     const setupEnd = source.indexOf("\n", source.indexOf(setupInclude));
@@ -138,6 +190,20 @@ export async function createCrsWaf(
       const policy = allowed + additions.map((type) => ` |${type}|`).join("");
       const extension = `SecAction "id:99000001,phase:1,pass,nolog,setvar:'tx.allowed_request_content_type=${policy}'"\n`;
       source = source.slice(0, setupEnd + 1) + extension + source.slice(setupEnd + 1);
+      if (precompiledStatements) {
+        const statements = parseSecLangSyntax(extension).map((statement) => ({
+          ...statement,
+          file: "main.conf",
+          line: source.slice(0, setupEnd + 1).split("\n").length,
+        }));
+        const insertionPoint = precompiledStatements.findIndex((statement) => statement.file !== "owasp-crs/setup.conf");
+        const index = insertionPoint < 0 ? precompiledStatements.length : insertionPoint;
+        precompiledStatements = [
+          ...precompiledStatements.slice(0, index),
+          ...statements,
+          ...precompiledStatements.slice(index),
+        ];
+      }
     }
   }
 
@@ -148,6 +214,7 @@ export async function createCrsWaf(
   const program = compileSecLang(source, {
     strict: true,
     files: bundle.files,
+    ...(precompiledStatements ? { precompiledStatements } : {}),
     regexBackend,
     detectors,
   });
@@ -160,7 +227,7 @@ export async function createCrsWaf(
   );
 
   return {
-    inspect({ request, bodyBytes, bodyText, clientIp }) {
+    inspect({ request, bodyBytes, bodyText, clientIp, inspectBody = true }) {
       if (!(request instanceof Request)) throw new TypeError("CRS inspection requires a Request");
       const headers = new Headers(request.headers);
       if (!headers.has("host")) headers.set("host", new URL(request.url).host);
@@ -173,7 +240,7 @@ export async function createCrsWaf(
         protocol: "HTTP/1.1",
         remoteAddr: clientIp,
       };
-      const result = executeSecLang(program, input);
+      const result = executeSecLang(program, input, { requestBodyAccess: inspectBody });
       if (!result.blocked) contexts.set(request, { input, transaction: result.transaction });
       return ruleHit(result, "request");
     },
@@ -208,12 +275,19 @@ export async function createCrsWaf(
         return null;
       }
 
+      // Media and binary responses pass through without teeing or buffering.
+      if (isBinaryResponse(response)) {
+        executeSecLang(program, input, { phases: [5], transaction: context.transaction });
+        return null;
+      }
+
       try {
         const buffered = await readBoundedResponse(
           response.clone(),
           maxResponseBytes,
           tryReserveBuffer,
           releaseBuffer,
+          responseTooLarge,
         );
         if (buffered.kind === "buffer_capacity") return { error: "response_buffer_capacity" };
         if (buffered.kind === "too_large") {

@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { verifyFullCrs } from "./verify-full-crs.mjs";
 import { fetchBytesWithRetry } from "./fetch-with-retry.mjs";
+import { expandSecLangSources } from "./.build/scr/seclang/sources.js";
 
 function option(name, fallback) {
   const index = process.argv.indexOf(name);
@@ -130,6 +131,12 @@ for (const spec of registry.sources) {
   upstreams.push({ id: spec.id, repository: spec.repository, ref, commit, files: manifest });
 }
 const bundle = { version: 1, format: "seclang-source-bundle", source, files, upstreams };
+bundle.ast = expandSecLangSources(bundle.source, { files: bundle.files });
+const integrityPayload = JSON.stringify({ ...bundle });
+bundle.integrity = {
+  algorithm: "sha256",
+  digest: createHash("sha256").update(integrityPayload).digest("hex"),
+};
 const validation = await verifyFullCrs(bundle);
 const destination = option("--output", new URL("../rules/seclang-bundle.json", import.meta.url));
 await mkdir(new URL("./", destination), { recursive: true });

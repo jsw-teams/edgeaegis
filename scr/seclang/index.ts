@@ -462,6 +462,8 @@ export interface CompileSecLangOptions extends SecLangSourceOptions {
   lazyRegex?: boolean;
   regexBackend?: SecLangRegexBackend;
   detectors?: InjectionDetectors;
+  /** Expanded parser AST produced at build time from the same verified source bundle. */
+  precompiledStatements?: ReturnType<typeof expandSecLangSources>;
 }
 export function compileSecLang(
   source,
@@ -471,6 +473,7 @@ export function compileSecLang(
     lazyRegex = false,
     regexBackend,
     detectors,
+    precompiledStatements,
     fileName,
     files,
     requestBodyLimit = 2 * 1024 * 1024,
@@ -484,7 +487,7 @@ export function compileSecLang(
   )
     throw new Error("Invalid SecLang request body limit");
   const hostRequestBodyLimit = requestBodyLimit;
-  const statements = expandSecLangSources(source, { fileName, files });
+  const statements = precompiledStatements ?? expandSecLangSources(source, { fileName, files });
   phraseFiles = {
     ...Object.fromEntries(
       Object.entries(files ?? {})
@@ -1450,6 +1453,7 @@ export interface ExecuteSecLangOptions {
   phases?: number[];
   anomalyThreshold?: number;
   shouldSkip?: ((id: string) => boolean) | undefined;
+  requestBodyAccess?: boolean;
   transaction?: SecLangTransaction;
 }
 export function executeSecLang(
@@ -1460,6 +1464,7 @@ export function executeSecLang(
     phases = [1, 2],
     anomalyThreshold,
     shouldSkip,
+    requestBodyAccess,
     transaction,
   }: ExecuteSecLangOptions = {},
 ) {
@@ -1506,6 +1511,7 @@ export function executeSecLang(
     requestBodyAccess: program.settings.requestBodyAccess,
     responseBodyAccess: program.settings.responseBodyAccess,
   };
+  if (requestBodyAccess === false) context.requestBodyAccess = false;
   context.request = request;
   context.program = program;
   program.collections.refresh(context.txRecord);

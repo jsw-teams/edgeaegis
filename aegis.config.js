@@ -31,8 +31,18 @@ export default {
     maxTrackedIps: 10000,            // 最多跟踪 1 万个活跃 IP（超出自动淘汰最久未活跃项）
     burst: 120,                      // 突发令牌数
     refillPerSec: 20,                // 每秒恢复令牌数
-    banSeconds: 300,                 // 触发限流或多次攻击后的封禁时长（秒）
-    attackThreshold: 3               // 60 秒内命中 3 次 WAF 拦截即自动临时封禁
+    banSeconds: 300,                 // 触发确认攻击后的初始封禁时长（秒）
+    maxBanSeconds: 3600,             // 连续违规采用阶梯封禁，上限 1 小时
+    rateLimitBanThreshold: 5,         // 连续 5 次令牌耗尽才封禁，单次返回短时 429
+    attackThreshold: 3,               // 60 秒内命中 3 次 WAF 拦截即自动临时封禁
+    maxBannedIps: 10000
+  },
+
+  circuitBreaker: {
+    failureThreshold: 5,
+    openDurationMs: 15000,
+    halfOpenMaxProbes: 1,
+    failureStatuses: [502, 503, 504]
   },
 
   // 免费边缘函数可直接使用的 CIDR 组，无需付费平台 IP Group API 或运行时远程查询。
@@ -44,7 +54,7 @@ export default {
     enabled: true,
     mode: "block",                   // "block"（拦截并返回403）| "monitor"（仅记录放行）
     engine: "crs",
-    crs: { maxResponseBytes: 1024 * 1024 },
+    crs: { maxResponseBytes: 1024 * 1024, responseTooLarge: "reject" },
     inspectBody: true,
     // 规则完整运行在允许的请求体内；超过 maxBodyBytes 的请求直接返回 413。
     allowPaths: [],

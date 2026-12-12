@@ -54,7 +54,11 @@ async function runServer(isDev) {
 
   const port = Number(process.env.PORT || config.listen?.port || 8787);
   const host = process.env.HOST || config.listen?.host || (isDev ? "127.0.0.1" : "0.0.0.0");
-  const instance = await startNodeServer(shield, { host, port });
+  const instance = await startNodeServer(shield, {
+    host,
+    port,
+    trustedProxyCidrs: config.listen?.trustedProxyCidrs || config.trustedProxyCidrs || [],
+  });
   console.log(`EdgeAegis (${isDev ? "dev" : "prod"}) 已启动 -> http://${instance.host}:${instance.port}`);
   console.log(`健康检查端点 -> http://${instance.host}:${instance.port}/health`);
 

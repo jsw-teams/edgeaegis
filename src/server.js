@@ -6,10 +6,78 @@
  */
 import { createServer } from "node:http";
 import { Readable } from "node:stream";
+import { isIpInCidr, parseCidr, parseIp } from "./ip-address.js";
+
+function normalizeIp(value) {
+  try {
+    const address = parseIp(value);
+    return address.isIPv4MappedAddress() ? address.toIPv4Address().toString() : address.toString();
+  } catch {
+    return undefined;
+  }
+}
+
+function compileTrustedProxies(cidrs = []) {
+  if (!Array.isArray(cidrs)) throw new TypeError("trustedProxyCidrs must be an array");
+  return cidrs.map((value) => parseCidr(value));
+}
+
+function isTrustedProxy(value, networks) {
+  let address;
+  try { address = parseIp(value); } catch { return false; }
+  const mapped = address.isIPv4MappedAddress();
+  const v4 = mapped ? address.toIPv4Address() : address;
+  return networks.some(([network, prefix]) => {
+    if (network.family === v4.family && isIpInCidr(v4, network, prefix)) return true;
+    return mapped && network.family === 6 && prefix >= 96 && isIpInCidr(address, network, prefix);
+  });
+}
+
+export function resolveNodeClientIp(req, trustedProxyCidrs = []) {
+  const peer = normalizeIp(req.socket?.remoteAddress || "");
+  if (!peer) return "127.0.0.1";
+  const networks = Array.isArray(trustedProxyCidrs) && trustedProxyCidrs.every((entry) =>
+    Array.isArray(entry) && entry.length === 2 && entry[0]?.bytes)
+    ? trustedProxyCidrs
+    : compileTrustedProxies(trustedProxyCidrs);
+  if (!isTrustedProxy(peer, networks)) return peer;
+
+  const raw = req.headers?.["x-forwarded-for"];
+  const chain = typeof raw === "string" ? raw.split(",").map((part) => part.trim()) : [];
+  if (!chain.length || chain.length > 32) return peer;
+  let current = peer;
+  for (let index = chain.length - 1; index >= 0; index--) {
+    if (!isTrustedProxy(current, networks)) break;
+    const candidate = normalizeIp(chain[index]);
+    if (!candidate) return peer;
+    current = candidate;
+  }
+  return current;
+}
+
+function waitForDrain(res, req) {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      res.off("drain", onDrain);
+      res.off("close", onClose);
+      res.off("error", onError);
+      req.off("aborted", onClose);
+    };
+    const onDrain = () => { cleanup(); resolve(true); };
+    const onClose = () => { cleanup(); resolve(false); };
+    const onError = (error) => { cleanup(); reject(error); };
+    res.once("drain", onDrain);
+    res.once("close", onClose);
+    res.once("error", onError);
+    req.once("aborted", onClose);
+    if (res.destroyed || req.aborted) onClose();
+  });
+}
 
 export function startNodeServer(shield, options = {}) {
   const host = options.host || "127.0.0.1";
   const port = options.port ?? 8787;
+  const trustedProxyCidrs = compileTrustedProxies(options.trustedProxyCidrs || []);
 
   const server = createServer(
     {
@@ -19,6 +87,20 @@ export function startNodeServer(shield, options = {}) {
       keepAliveTimeout: 5000
     },
     async (req, res) => {
+      const abortController = new AbortController();
+      let reader;
+      let clientDisconnected = false;
+      const abortRequest = () => {
+        clientDisconnected = true;
+        abortController.abort();
+        if (reader) void reader.cancel().catch(() => {});
+      };
+      const onResponseClose = () => {
+        if (!res.writableEnded) abortRequest();
+      };
+      req.once("aborted", abortRequest);
+      res.once("close", onResponseClose);
+      res.once("error", abortRequest);
       try {
         const reqHost = req.headers.host || `${host}:${port}`;
         const urlStr = `http://${reqHost}${req.url || "/"}`;
@@ -29,14 +111,14 @@ export function startNodeServer(shield, options = {}) {
         }
 
         const method = req.method || "GET";
-        const init = { method, headers };
+        const init = { method, headers, signal: abortController.signal };
         if (method !== "GET" && method !== "HEAD") {
           init.body = Readable.toWeb(req);
           init.duplex = "half";
         }
 
         const webReq = new Request(urlStr, init);
-        const clientIp = req.socket?.remoteAddress || "127.0.0.1";
+        const clientIp = resolveNodeClientIp(req, trustedProxyCidrs);
         const webRes = await shield.handle(webReq, { clientIp });
 
         res.statusCode = webRes.status;
@@ -55,21 +137,31 @@ export function startNodeServer(shield, options = {}) {
           return;
         }
 
-        const reader = webRes.body.getReader();
+        reader = webRes.body.getReader();
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
           if (!res.write(value)) {
-            await new Promise((resolve) => res.once("drain", resolve));
+            if (!await waitForDrain(res, req)) throw new Error("client_disconnected");
           }
         }
-        res.end();
+        if (!res.destroyed) res.end();
       } catch {
-        if (!res.headersSent) {
+        if (clientDisconnected || res.destroyed || req.aborted) {
+          // The response stream has been cancelled and the connection is gone.
+        } else if (!res.headersSent) {
           res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
           res.end('{"error":"bad_request"}');
         } else {
           res.destroy();
+        }
+      } finally {
+        req.off("aborted", abortRequest);
+        res.off("close", onResponseClose);
+        res.off("error", abortRequest);
+        if (reader) {
+          if (clientDisconnected) void reader.cancel().catch(() => {});
+          try { reader.releaseLock(); } catch { /* Already released by the stream. */ }
         }
       }
     }

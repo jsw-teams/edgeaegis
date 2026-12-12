@@ -10,6 +10,7 @@ const wasmDirectory = new URL("../scr/seclang/vendor/", import.meta.url);
 export async function createCrsWafFromFiles({
   bundlePath = defaultRules,
   maxResponseBytes,
+  responseTooLarge,
   allowedRequestContentTypes,
 } = {}) {
   const path = resolve(bundlePath);
@@ -22,6 +23,7 @@ export async function createCrsWafFromFiles({
     pcre2Module,
     injectionModule,
     maxResponseBytes,
+    responseTooLarge,
     allowedRequestContentTypes,
   });
 }

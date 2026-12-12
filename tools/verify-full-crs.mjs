@@ -11,6 +11,7 @@ export async function verifyFullCrs(bundle) {
   const compiled = compileSecLang(bundle.source, {
     strict: true,
     files: bundle.files,
+    ...(bundle.ast ? { precompiledStatements: bundle.ast } : {}),
     ...(await loadSecLangBackends()),
   });
   let steps = 0;

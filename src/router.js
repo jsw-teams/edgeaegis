@@ -39,6 +39,7 @@ export function createRouter(routes = []) {
       methods,
       preserveHost: Boolean(raw.preserveHost),
       stripPrefix: Boolean(raw.stripPrefix),
+      bodyInspection: raw.bodyInspection === "passthrough" ? "passthrough" : "inspect",
       timeoutMs: raw.timeoutMs
     };
 

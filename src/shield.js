@@ -16,7 +16,7 @@ import { createProxyHandler } from "./proxy.js";
 import { createErrorPageResponse, validateErrorPage } from "./error-pages.js";
 import { compileIpGroups } from "./ip-groups.js";
 
-const TEXT_BODY_RE = /^(?:application\/(?:json|[^;]+\+json|x-www-form-urlencoded|xml|graphql)|text\/|multipart\/form-data)(?:\s*;|$)/i;
+const UTF8_DECODER = new TextDecoder();
 
 export function createShield(config = {}, runtime = {}) {
   const limits = {
@@ -66,6 +66,7 @@ export function createShield(config = {}, runtime = {}) {
   const router = createRouter(config.routes || []);
   const proxy = createProxyHandler({
     timeoutMs: limits.upstreamTimeoutMs,
+    ...(config.circuitBreaker || {}),
     fetchImpl: runtime.fetch || globalThis.fetch
   });
   const functions = runtime.functions || {};
@@ -120,21 +121,23 @@ export function createShield(config = {}, runtime = {}) {
     // returned as-is so its bidirectional stream remains attached.
     if (response.status === 101) return response;
     if (!securityHeaders.length && !extraHeaders) return response;
-    const headers = new Headers(response.headers);
-    for (let i = 0; i < securityHeaders.length; i++) {
-      const [k, v] = securityHeaders[i];
-      if (!headers.has(k)) headers.set(k, v);
-    }
-    if (extraHeaders) {
-      for (const [k, v] of Object.entries(extraHeaders)) {
-        headers.set(k, String(v));
+    const apply = (headers) => {
+      for (let i = 0; i < securityHeaders.length; i++) {
+        const [k, v] = securityHeaders[i];
+        if (!headers.has(k)) headers.set(k, v);
       }
+      if (extraHeaders) {
+        for (const [k, v] of Object.entries(extraHeaders)) headers.set(k, String(v));
+      }
+    };
+    try {
+      apply(response.headers);
+      return response;
+    } catch {
+      const headers = new Headers(response.headers);
+      apply(headers);
+      return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
     }
-    return new Response(response.body, {
-      status: response.status,
-      statusText: response.statusText,
-      headers
-    });
   }
 
   function makeBlockedResponse(request, status, code, ruleId, retryAfter) {
@@ -345,11 +348,20 @@ export function createShield(config = {}, runtime = {}) {
       if (!skipWaf && waf.enabled) {
         let bodyText = "";
         const hasBody = request.method !== "GET" && request.method !== "HEAD";
-        const contentType = request.headers.get("content-type") || "";
-        if (hasBody && waf.inspectBody && (wafInspector || TEXT_BODY_RE.test(contentType))) {
-          const buffered = await readBoundedBody(request, limits.maxBodyBytes);
+        const inspectRequestBody = hasBody && waf.inspectBody && route.bodyInspection !== "passthrough";
+        if (inspectRequestBody) {
+          const lightInspectionLimit = wafInspector ? limits.maxBodyBytes : Math.min(limits.maxBodyBytes, waf.maxInspectBodyBytes);
+          const declaredLength = Number(request.headers.get("content-length"));
+          if (!wafInspector && Number.isFinite(declaredLength) && declaredLength > lightInspectionLimit) {
+            cancelBody(request.body);
+            return makeErrorResponse(request, 413, "body_inspection_limit");
+          }
+          const buffered = await readBoundedBody(request, lightInspectionLimit);
           if (buffered.error === "payload_too_large") {
-            return makeErrorResponse(request, 413, "payload_too_large");
+            const reason = !wafInspector && lightInspectionLimit < limits.maxBodyBytes
+              ? "body_inspection_limit"
+              : "payload_too_large";
+            return makeErrorResponse(request, 413, reason);
           }
           if (buffered.error === "body_buffer_budget") {
             stats.rejectedOverload += 1;
@@ -363,13 +375,12 @@ export function createShield(config = {}, runtime = {}) {
           // multipart processors see the complete accepted body without an
           // additional UTF-8 decode or the legacy 64 KiB light-engine cap.
           if (!wafInspector) {
-            const sliceLen = Math.min(bodyBytes.byteLength, waf.maxInspectBodyBytes);
-            bodyText = new TextDecoder().decode(bodyBytes.subarray(0, sliceLen));
+            bodyText = UTF8_DECODER.decode(bodyBytes);
           }
         }
 
         const inspection = wafInspector
-          ? { request, bodyBytes, clientIp }
+          ? { request, bodyBytes, clientIp, inspectBody: route.bodyInspection !== "passthrough" }
           : {
               pathname: url.pathname,
               search: url.search,
@@ -378,21 +389,23 @@ export function createShield(config = {}, runtime = {}) {
               bodyBytes,
               request,
               clientIp,
-              headers: Array.from(request.headers, ([name, value]) => name + ": " + value).join("\n")
+              headers: waf.inspectHeaders
+                ? Array.from(request.headers, ([name, value]) => name + ": " + value).join("\n")
+                : undefined
             };
         let hit = wafInspector ? wafInspector.inspect(inspection) : waf.inspect(inspection);
         if (!hit && wafInspector && config.waf?.customRules?.length) {
           const hasCustomBodyRules = config.waf.customRules.some((rule) => rule?.target === "body");
           const hasCustomHeaderRules = config.waf.customRules.some((rule) => rule?.target === "headers");
           const customBodyText = hasCustomBodyRules && bodyBytes
-            ? new TextDecoder().decode(bodyBytes.subarray(0, waf.maxInspectBodyBytes))
+            ? UTF8_DECODER.decode(bodyBytes)
             : "";
           hit = waf.inspect({
             pathname: url.pathname,
             search: url.search,
             userAgent: request.headers.get("user-agent") || "",
             bodyText: customBodyText,
-            headers: hasCustomHeaderRules
+            headers: hasCustomHeaderRules && waf.inspectHeaders
               ? Array.from(request.headers, ([name, value]) => name + ": " + value).join("\n")
               : "",
           });
