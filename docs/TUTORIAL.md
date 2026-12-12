@@ -123,7 +123,7 @@ Node/VPS 启动时会加载仓库中的完整 SecLang 规则及 WASM 检测后�
 
 ```bash
 npm run doctor   # 校验配置是否合法
-npm test         # 运行自动化安全与并发测试
+npm test         # 审计运行时依赖、构建 CRS 规则包并校验完整规则库
 npm run bench    # 实测 10,000 次请求的 CPU 耗时与内存占用
 npm run build:crs:cloudflare # 检查完整 CRS Worker bundle
 ```

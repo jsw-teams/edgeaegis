@@ -13,6 +13,10 @@ export function createRouter(routes = []) {
     if (!raw || !raw.pattern || !raw.target) {
       throw new Error(`Invalid route definition: ${JSON.stringify(raw)}`);
     }
+    if (raw.maxBodyBytes !== undefined &&
+        (!Number.isSafeInteger(raw.maxBodyBytes) || raw.maxBodyBytes < 1 || raw.maxBodyBytes > 1024 * 1024 * 1024)) {
+      throw new RangeError("route.maxBodyBytes must be an integer from 1 to 1073741824");
+    }
 
     let host = "";
     let pathPattern = raw.pattern.trim();
@@ -40,6 +44,7 @@ export function createRouter(routes = []) {
       preserveHost: Boolean(raw.preserveHost),
       stripPrefix: Boolean(raw.stripPrefix),
       bodyInspection: raw.bodyInspection === "passthrough" ? "passthrough" : "inspect",
+      maxBodyBytes: raw.maxBodyBytes,
       timeoutMs: raw.timeoutMs
     };
 

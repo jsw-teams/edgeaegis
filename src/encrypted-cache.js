@@ -47,7 +47,7 @@ function unpackPayload(payload) {
       typeof entry[0] !== "string" || typeof entry[1] !== "string")) return null;
   const headers = new Headers();
   try {
-    for (const [name, value] of entries) headers.set(name, value);
+    for (const [name, value] of entries) headers.append(name, value);
   } catch {
     return null;
   }

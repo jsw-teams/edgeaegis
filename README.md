@@ -19,7 +19,7 @@ npm run doctor
 npm run dev
 ```
 
-The server listens on `127.0.0.1:8787` by default. Run `npm test` for the local functional suite and platform build checks.
+The server listens on `127.0.0.1:8787` by default. Run `npm test` to audit runtime dependencies, build the verified CRS bundle, and validate the complete CRS corpus.
 
 ## Complete rules and CPU use
 
@@ -127,7 +127,7 @@ Tencent documents managed IP groups as Standard and Enterprise plan features, wh
 | `npm run build:edgeone` | Build the Tencent EdgeOne Fetch API function entry. |
 | `npm run doctor` | Load the config and report the runtime version. |
 | `npm run bench` | Run the built-in lightweight WAF benchmark. |
-| `npm test` | Run lightweight, SecLang, CRS integration, real `workerd`, and bundle checks. |
+| `npm test` | Audit runtime dependencies, build the CRS bundle, and validate the complete CRS corpus. |
 | `npm run build:crs:cloudflare` | Dry-run the CRS Cloudflare worker bundle. |
 | `npm run deploy` | Compile full CRS assets and deploy the Cloudflare Worker. |
 | `npm run rules:sync` | Fetch, verify, and compile the latest registered rules. |

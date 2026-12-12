@@ -4,11 +4,12 @@
  * 命令：init | dev | start | build [platform] | doctor | bench
  */
 import { readFile, writeFile, mkdir } from "node:fs/promises";
-import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { dirname, relative, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createShield } from "./shield.js";
 import { startNodeServer } from "./server.js";
 import { getTrustedClientIp, supportedClientIpPlatforms } from "./client-ip.js";
+import { isSupportedNodeVersion } from "./node-version.js";
 import healthFn from "../functions/health.js";
 
 const [, , command = "help", arg1] = process.argv;
@@ -80,11 +81,12 @@ async function runBuild(platform = "cloudflare") {
   const htmlErrors = { ...(await loadHtmlErrors()), ...(config.errorPages || {}) };
   const { buildErrorPages } = await import("../tools/build-error-pages.mjs");
   const generatedPages = await buildErrorPages(resolve(outDir, "errors"), htmlErrors);
-  const adapter = platform === "cloudflare" || platform === "vercel" || platform === "netlify"
-    ? platform
-    : "generic-edge";
-  const entry = `export { default } from "../../src/adapters/${adapter}.js";\n`;
+  const adapter = platform;
   const outFile = resolve(outDir, "worker.js");
+  const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const adapterPath = relative(outDir, resolve(packageRoot, "src", "adapters", `${adapter}.js`)).replaceAll("\\", "/");
+  const adapterSpecifier = adapterPath.startsWith(".") ? adapterPath : `./${adapterPath}`;
+  const entry = `export { default } from "${adapterSpecifier}";\n`;
   await writeFile(outFile, entry, "utf8");
   console.log(`构建完成：dist/${platform}/worker.js；静态错误页 ${generatedPages.map(({ page }) => page).join(", ")}`);
 }
@@ -122,8 +124,8 @@ async function runBench() {
 }
 
 async function runDoctor() {
-  const major = Number(process.versions.node.split(".")[0]);
-  console.log(`Node.js 版本: ${process.version} (${major >= 18 ? "OK" : "需要 >=18.18"})`);
+  const supported = isSupportedNodeVersion(process.versions.node);
+  console.log(`Node.js 版本: ${process.version} (${supported ? "OK" : "需要 >=20.19.0"})`);
   try {
     const cfg = await loadUserConfig();
     console.log(`配置校验: OK (已加载 ${cfg.routes?.length || 0} 条路由，WAF=${cfg.waf?.enabled !== false ? "开启" : "关闭"})`);
@@ -161,5 +163,5 @@ switch (command) {
   npm run build [platform]  生成边缘部署入口 (${supportedClientIpPlatforms.join("/")})
   npm run doctor            检查运行环境与配置文件
   npm run bench             运行 10,000 次请求内存与 CPU 基准测试
-  npm test                  运行完整单元测试与并发压力测试`);
+  npm test                  审计运行时依赖、构建 CRS 并校验完整规则库`);
 }

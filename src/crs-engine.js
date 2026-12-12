@@ -2,6 +2,7 @@ import { compileSecLang, executeSecLang } from "../scr/seclang/index.js";
 import { parseSecLangSyntax } from "../scr/seclang/syntax.js";
 import { createInjectionDetectors } from "../scr/seclang/libinjection.js";
 import { createPCRE2Backend } from "../scr/seclang/pcre2.js";
+import { findLastCrsSetupInsertionIndex } from "./crs-ast.js";
 
 const encoder = new TextEncoder();
 const BINARY_RESPONSE_TYPE = /^(?:image|video|audio|font)\//i;
@@ -196,8 +197,7 @@ export async function createCrsWaf(
           file: "main.conf",
           line: source.slice(0, setupEnd + 1).split("\n").length,
         }));
-        const insertionPoint = precompiledStatements.findIndex((statement) => statement.file !== "owasp-crs/setup.conf");
-        const index = insertionPoint < 0 ? precompiledStatements.length : insertionPoint;
+        const index = findLastCrsSetupInsertionIndex(precompiledStatements);
         precompiledStatements = [
           ...precompiledStatements.slice(0, index),
           ...statements,

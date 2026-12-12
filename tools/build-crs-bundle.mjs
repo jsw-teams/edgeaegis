@@ -21,6 +21,6 @@ bundle.integrity = {
 };
 
 const temporary = `${bundlePath}.tmp`;
-await writeFile(temporary, `${JSON.stringify(bundle, null, 2)}\n`);
+await writeFile(temporary, JSON.stringify(bundle));
 await rename(temporary, bundlePath);
 console.log(JSON.stringify({ statements: bundle.ast.length, integrity: bundle.integrity.digest }));

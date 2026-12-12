@@ -10,7 +10,7 @@
 
 // 危险字符快速预筛（若纯字母数字和常见路径符，直接跳过大部分检测）
 const SUSPICIOUS_PATH_RE = /(?:\.\.|%2e|%2f|%5c|%00|\.(?:env|git|svn|bak|sql|ini|htaccess)|wp-config|etc\/passwd)/i;
-const SUSPICIOUS_INPUT_RE = /['"<>;=`$\\]|(?:union|select|insert|update|delete|drop|script|on[a-z]+|eval|exec|169\.254\.|127\.0\.0\.1|localhost|https?:\/\/|\/\/)/i;
+const SUSPICIOUS_INPUT_RE = /['"<>;=`$\\\r\n]|(?:union|select|insert|update|delete|drop|script|on[a-z]+|eval|exec|169\.254\.|127\.0\.0\.1|localhost|https?:\/\/|\/\/)/i;
 const URL_CANDIDATE_RE = /(?:https?:)?\/\/[^\s<>"'`]{1,2048}/gi;
 
 import { parseCidr, parseIp, isIpInCidr } from "./ip-address.js";
@@ -40,21 +40,21 @@ const BUILTIN_RULES = [
     id: "waf-sqli",
     group: "sqli",
     targets: ["query", "body"],
-    pattern: /(?:\bunion\s+(?:all\s+)?select\b|\bselect\s+[\w*,()\s]{1,60}\bfrom\b|\b(?:insert\s+into|update\s+\w+\s+set|delete\s+from|drop\s+(?:table|database))\b|(?:['"]\s*)?(?:or|and)\s+(?:'?\d+'?\s*=\s*'?\d+'?|true\b)|\bsleep\s*\(\s*\d+\s*\)|\bbenchmark\s*\(|\binformation_schema\b)/i,
+    pattern: /(?:\bunion\s+(?:all\s+)?select\b|\bselect\s+[\w*,()\s]{1,60}\bfrom\b|\b(?:insert\s+into|update\s+\w+\s+set|delete\s+from|drop\s+(?:table|database))\b|(?:['"`]\s*)?(?:or|and)\s+(?:'?\d+'?\s*=\s*'?\d+'?)|['"`]\s*(?:or|and)\s+['"`][^'"`]{1,16}['"`]\s*=\s*['"`][^'"`]{1,16}(?:['"`]|$|[&;\s])|(?:['"`]\s*|\(\s*|\b\d+\s+)(?:or|and)\s+\(?\s*true\b|\bsleep\s*\(\s*\d+\s*\)|\bbenchmark\s*\(|\binformation_schema\b)/i,
     message: "SQL injection pattern detected"
   },
   {
     id: "waf-xss",
     group: "xss",
     targets: ["query", "body"],
-    pattern: /<\s*script\b|javascript\s*:|\bon[a-z][\w:-]*\s*=|<\s*(?:iframe|object|embed|svg)\b[^>]*?(?:src|on[a-z]+\s*=)/i,
+    pattern: /<\s*script\b|javascript\s*:|vbscript\s*:|<[^>]{0,256}\bon[a-z]{2,24}\s*=|(?:^|[?&;=\s"'`])on[a-z]{2,24}\s*=\s*(?:(?:javascript|vbscript)\s*:|[a-z_$][\w$]*\s*\()|<\s*(?:iframe|object|embed|svg)\b[^>]*?(?:src|on[a-z]{2,24}\s*=)/i,
     message: "Cross-site scripting (XSS) pattern detected"
   },
   {
     id: "waf-cmd-injection",
     group: "cmdInjection",
     targets: ["query", "body"],
-    pattern: /(?:[;&|`]\s*(?:cat|ls|id|whoami|uname|wget|curl|nc|bash|sh|python|perl|php)\b|\$\(\s*(?:cat|id|whoami|curl|wget|sh|bash)\b|\b(?:bash|sh)\s+-c\s+|\b(?:curl|wget)\s+https?:\/\/)/i,
+    pattern: /(?:[;\r\n|`]\s*(?:cat|ls|id|whoami|uname|wget|curl|nc|bash|sh|python|perl|php)\b|\$\(\s*(?:cat|id|whoami|curl|wget|sh|bash)\b|\b(?:bash|sh)\s+-c\s+|\b(?:curl|wget)\s+https?:\/\/)/i,
     message: "OS command injection pattern detected"
   },
   {
@@ -99,8 +99,7 @@ function normalizeInput(input) {
   }
   return value
     .replace(/\/\*[\s\S]*?\*\//g, " ")
-    .replace(/\u0000/g, "")
-    .replace(/[\r\n\t\f\v]+/g, " ");
+    .replace(/\u0000/g, "");
 }
 
 function isPrivateAddress(hostname) {
@@ -128,8 +127,12 @@ function containsUnsafeUrl(input) {
 }
 
 function ruleMatches(rule, input) {
-  if (rule.id === "waf-ssrf" && containsUnsafeUrl(input)) return true;
+  if (rule.id === "waf-ssrf") return containsUnsafeUrl(input);
   rule.pattern.lastIndex = 0;
+  if (rule.id === "waf-xss") {
+    const compactProtocol = input.replace(/[\x00-\x20]/g, "");
+    if (/(?:javascript|vbscript):/i.test(compactProtocol)) return true;
+  }
   return rule.pattern.test(input);
 }
 
@@ -151,12 +154,14 @@ export function createWafEngine(wafConfig = {}) {
   const inspectCustomQuery = customRules.some((rule) => rule?.target === "query");
   const inspectCustomBody = customRules.some((rule) => rule?.target === "body");
 
-  for (const rule of BUILTIN_RULES) {
-    if (ruleSwitches[rule.group] === false) continue;
-    if (rule.targets.includes("path")) pathRules.push(rule);
-    if (rule.targets.includes("query")) queryRules.push(rule);
-    if (rule.targets.includes("body")) bodyRules.push(rule);
-    if (rule.targets.includes("ua")) uaRules.push(rule);
+  if (wafConfig.includeBuiltinRules !== false) {
+    for (const rule of BUILTIN_RULES) {
+      if (ruleSwitches[rule.group] === false) continue;
+      if (rule.targets.includes("path")) pathRules.push(rule);
+      if (rule.targets.includes("query")) queryRules.push(rule);
+      if (rule.targets.includes("body")) bodyRules.push(rule);
+      if (rule.targets.includes("ua")) uaRules.push(rule);
+    }
   }
 
   for (const custom of customRules) {

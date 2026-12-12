@@ -24,8 +24,7 @@ export class BoundedLRU {
   clear() { this.map.clear(); }
 }
 
-/** Active bans live outside the evicting token LRU. At capacity, new bans are
- * refused until stale entries can be reclaimed; live bans are never displaced. */
+/** Active bans live outside the evicting token LRU and are independently bounded. */
 class BanTable {
   constructor(maxEntries, escalationWindowMs) {
     this.maxEntries = Math.max(16, maxEntries | 0);
@@ -48,7 +47,18 @@ class BanTable {
           if (now - candidate.lastBan >= this.escalationWindowMs && candidate.until <= now) this.map.delete(key);
         }
       }
-      if (this.map.size >= this.maxEntries) return undefined;
+      if (this.map.size >= this.maxEntries) {
+        let victim;
+        for (const [key, candidate] of this.map) {
+          const remaining = Math.max(0, candidate.until - now);
+          if (!victim || remaining < victim.remaining ||
+              (remaining === victim.remaining && candidate.level < victim.level) ||
+              (remaining === victim.remaining && candidate.level === victim.level && candidate.lastBan < victim.lastBan)) {
+            victim = { key, remaining, level: candidate.level, lastBan: candidate.lastBan };
+          }
+        }
+        if (victim) this.map.delete(victim.key);
+      }
       entry = { until: 0, level: 0, lastBan: 0 };
       this.map.set(ip, entry);
     }

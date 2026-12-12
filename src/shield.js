@@ -43,21 +43,10 @@ export function createShield(config = {}, runtime = {}) {
   const rateLimiter = new RateLimiter(config.rateLimit || {});
   const ipGroups = compileIpGroups(config.ipGroups || []);
   const crsEnabled = config.waf?.engine === "crs";
-  const customOnlyConfig = crsEnabled
-    ? {
-        ...(config.waf || {}),
-        rules: {
-          sqli: false,
-          xss: false,
-          pathTraversal: false,
-          cmdInjection: false,
-          ssrf: false,
-          sensitiveFiles: false,
-          badBots: false,
-        },
-      }
+  const lightWafConfig = crsEnabled
+    ? { ...(config.waf || {}), includeBuiltinRules: false }
     : config.waf || {};
-  const waf = createWafEngine(customOnlyConfig);
+  const waf = createWafEngine(lightWafConfig);
   const wafInspector = crsEnabled ? runtime.wafInspector : null;
   if (config.waf?.engine === "crs" && typeof wafInspector?.inspect !== "function")
     throw new Error("CRS mode was requested, but this adapter did not load a CRS inspector");
@@ -247,7 +236,10 @@ export function createShield(config = {}, runtime = {}) {
             target: hit.target,
           }, requestContext);
         if (waf.mode === "block") {
-          rateLimiter.recordAttack(clientIp);
+          const nonAttackResponseFailure = response.status >= 500 || hit.status >= 500 ||
+            hit.rule.id === "seclang-response-size-limit" ||
+            hit.rule.id === "seclang-response-inspection-failed";
+          if (!nonAttackResponseFailure) rateLimiter.recordAttack(clientIp);
           cancelBody(response.body);
           return makeBlockedResponse(request, hit.status || 403, "waf_blocked", hit.rule.id);
         }
@@ -302,14 +294,6 @@ export function createShield(config = {}, runtime = {}) {
           return makeErrorResponse(request, 431, "too_many_headers");
       }
 
-      const contentLengthHeader = request.headers.get("content-length");
-      if (contentLengthHeader) {
-        const len = Number(contentLengthHeader);
-        if (!Number.isFinite(len) || len < 0 || len > limits.maxBodyBytes) {
-          return makeErrorResponse(request, 413, "payload_too_large");
-        }
-      }
-
       // 3. 路由与 HTTP 方法匹配
       const route = router.match(url.hostname, url.pathname);
       if (!route) {
@@ -317,6 +301,15 @@ export function createShield(config = {}, runtime = {}) {
       }
       if (!route.methods.has(request.method.toUpperCase())) {
         return applySecurityHeaders(Response.json({ error: "method_not_allowed" }, { status: 405 }));
+      }
+
+      const routeMaxBodyBytes = route.maxBodyBytes ?? limits.maxBodyBytes;
+      const contentLengthHeader = request.headers.get("content-length");
+      if (contentLengthHeader) {
+        const len = Number(contentLengthHeader);
+        if (!Number.isFinite(len) || len < 0 || len > routeMaxBodyBytes) {
+          return makeErrorResponse(request, 413, "payload_too_large");
+        }
       }
 
       // 4. 客户端 IP 提取（优先信任云平台/Node 传入的 verifiedClientIp）
@@ -350,7 +343,7 @@ export function createShield(config = {}, runtime = {}) {
         const hasBody = request.method !== "GET" && request.method !== "HEAD";
         const inspectRequestBody = hasBody && waf.inspectBody && route.bodyInspection !== "passthrough";
         if (inspectRequestBody) {
-          const lightInspectionLimit = wafInspector ? limits.maxBodyBytes : Math.min(limits.maxBodyBytes, waf.maxInspectBodyBytes);
+          const lightInspectionLimit = wafInspector ? routeMaxBodyBytes : Math.min(routeMaxBodyBytes, waf.maxInspectBodyBytes);
           const declaredLength = Number(request.headers.get("content-length"));
           if (!wafInspector && Number.isFinite(declaredLength) && declaredLength > lightInspectionLimit) {
             cancelBody(request.body);
