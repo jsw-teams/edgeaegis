@@ -229,8 +229,11 @@ export async function createCrsWaf(
   return {
     inspect({ request, bodyBytes, bodyText, clientIp, inspectBody = true }) {
       if (!(request instanceof Request)) throw new TypeError("CRS inspection requires a Request");
-      const headers = new Headers(request.headers);
-      if (!headers.has("host")) headers.set("host", new URL(request.url).host);
+      let headers = request.headers;
+      if (!headers.has("host")) {
+        headers = new Headers(headers);
+        headers.set("host", new URL(request.url).host);
+      }
       const input = {
         url: request.url,
         method: request.method,

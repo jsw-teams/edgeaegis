@@ -76,4 +76,4 @@ npm test
 npm run build:crs:cloudflare
 ```
 
-The scheduled GitHub Actions workflow runs every six hours on `main`. It checks the current bundle on the test matrix, retries transient upstream fetch failures with a timeout and bounded backoff, verifies Git blob and SHA-256 checksums, compiles every source SecLang statement in strict mode, checks common inbound and outbound attacks, and performs a Cloudflare dry run. Only a bundle that passes those checks can be committed by the scheduled job.
+Rule synchronization is manual; there is no scheduled workflow that changes the bundle. The commands above retry transient upstream fetch failures with a timeout and bounded backoff, verify Git blob and SHA-256 checksums, compile every source SecLang statement in strict mode, check common inbound and outbound attacks, and perform a Cloudflare dry run. When a release change is pushed to `main`, `publish.yml` runs the verification and publishes the package through npm trusted publishing.

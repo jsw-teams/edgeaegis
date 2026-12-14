@@ -1,5 +1,6 @@
 /** PCRE2 primitive backend. SecLang parsing, matching policy and state remain in EdgeAegis. */
 export interface SecLangRegex {
+  test?(value: string): boolean;
   matcher(value: string): { find(): boolean; group(index: number): string | null };
   groupCount(): number;
   destroy?(): void;
@@ -7,6 +8,7 @@ export interface SecLangRegex {
 
 export interface SecLangRegexBackend {
   compile(pattern: string, options?: { binary?: boolean }): SecLangRegex;
+  reset?(): void;
 }
 
 type Exports = {
@@ -33,6 +35,9 @@ export class PCRE2Error extends Error {
 
 const SCRATCH_INPUT_SIZE = 4096;
 const SCRATCH_OUTPUT_SIZE = 16384;
+const MATCH_INPUT_CACHE_LIMIT = 2 * 1024 * 1024;
+const MATCH_INPUT_CACHE_MAX_ENTRIES = 4;
+const MATCH_INPUT_CACHE_MAX_BYTES = 4 * 1024 * 1024;
 
 /** Pass a statically imported WebAssembly.Module in Workers; bytes also work in Node.js. */
 export async function createPCRE2Backend(
@@ -87,9 +92,16 @@ export async function createPCRE2Backend(
 
   // Reusable scratch buffers eliminate 2x malloc/free per regex evaluation on Cloudflare Workers.
   const scratchInputPtr = allocate(SCRATCH_INPUT_SIZE + 1);
+  const scratchMatchInputPtr = allocate(SCRATCH_INPUT_SIZE + 1);
   const scratchOutputPtr = allocate(SCRATCH_OUTPUT_SIZE);
   const scratchInfoPtr = allocate(256);
   const scratchOffsetPtr = allocate(4);
+  let cachedMatchValue: string | undefined;
+  let cachedMatchPtr = 0;
+  let cachedMatchLength = 0;
+  let cachedMatchOwned = false;
+  const cachedLargeMatchInputs = new Map<string, { ptr: number; length: number }>();
+  let cachedLargeMatchInputBytes = 0;
 
   function textAt(ptr: number, capacity: number) {
     const bytes = mem().subarray(ptr, ptr + capacity);
@@ -115,6 +127,57 @@ export async function createPCRE2Backend(
     return { ptr, length, owned };
   }
 
+  function writeMatchInput(value: string): { ptr: number; length: number; owned: boolean } {
+    const length = value.length;
+    if (length > SCRATCH_INPUT_SIZE) {
+      const cached = cachedLargeMatchInputs.get(value);
+      if (cached) return { ...cached, owned: false };
+      if (
+        length <= MATCH_INPUT_CACHE_LIMIT &&
+        cachedLargeMatchInputs.size < MATCH_INPUT_CACHE_MAX_ENTRIES &&
+        cachedLargeMatchInputBytes + length <= MATCH_INPUT_CACHE_MAX_BYTES
+      ) {
+        const ptr = allocate(length + 1);
+        const view = mem();
+        for (let i = 0; i < length; i++) {
+          const code = value.charCodeAt(i);
+          if (code > 255) {
+            exports.free(ptr);
+            throw new Error("SecLang byte string contains a non-byte character");
+          }
+          view[ptr + i] = code;
+        }
+        view[ptr + length] = 0;
+        cachedLargeMatchInputs.set(value, { ptr, length });
+        cachedLargeMatchInputBytes += length;
+        return { ptr, length, owned: false };
+      }
+      return writeBinary(value);
+    }
+    if (value === cachedMatchValue)
+      return { ptr: cachedMatchPtr, length: cachedMatchLength, owned: false };
+    cachedMatchValue = undefined;
+    cachedMatchPtr = 0;
+    cachedMatchLength = 0;
+    cachedMatchOwned = false;
+
+    const ptr = scratchMatchInputPtr;
+    const view = mem();
+    for (let i = 0; i < length; i++) {
+      const code = value.charCodeAt(i);
+      if (code > 255) {
+        throw new Error("SecLang byte string contains a non-byte character");
+      }
+      view[ptr + i] = code;
+    }
+    view[ptr + length] = 0;
+    cachedMatchValue = value;
+    cachedMatchPtr = ptr;
+    cachedMatchLength = length;
+    cachedMatchOwned = false;
+    return { ptr, length, owned: false };
+  }
+
   function writePattern(value: string, binary = false) {
     if (binary) return writeBinary(value);
     const bytes = encoder.encode(value);
@@ -127,6 +190,16 @@ export async function createPCRE2Backend(
   }
 
   return {
+    reset() {
+      if (cachedMatchOwned) exports.free(cachedMatchPtr);
+      for (const { ptr } of cachedLargeMatchInputs.values()) exports.free(ptr);
+      cachedLargeMatchInputs.clear();
+      cachedLargeMatchInputBytes = 0;
+      cachedMatchValue = undefined;
+      cachedMatchPtr = 0;
+      cachedMatchLength = 0;
+      cachedMatchOwned = false;
+    },
     compile(pattern: string, { binary = false } = {}): SecLangRegex {
       const encoded = writePattern(pattern, binary);
       let ptr = 0;
@@ -155,6 +228,33 @@ export async function createPCRE2Backend(
       }
       return {
         groupCount: () => count,
+        test(value: string) {
+          if (!ptr) throw new PCRE2Error("PCRE2 pattern was destroyed");
+          const input = writeMatchInput(value);
+          try {
+            const rc = exports.pcre2_wasm_match(
+              ptr,
+              input.ptr,
+              input.length,
+              scratchOutputPtr,
+              SCRATCH_OUTPUT_SIZE,
+              matchLimit,
+              depthLimit,
+              0,
+              0,
+              0,
+              0,
+            );
+            if (rc === -999) return true;
+            if (rc < -2) {
+              exports.pcre2_wasm_error_message(rc, scratchOutputPtr, SCRATCH_OUTPUT_SIZE);
+              throw new PCRE2Error(`PCRE2 match: ${textAt(scratchOutputPtr, SCRATCH_OUTPUT_SIZE)}`, rc);
+            }
+            return rc > 0;
+          } finally {
+            if (input.owned) exports.free(input.ptr);
+          }
+        },
         destroy() {
           if (ptr) exports.pcre2_wasm_free(ptr);
           ptr = 0;
@@ -164,7 +264,7 @@ export async function createPCRE2Backend(
           return {
             find() {
               if (!ptr) throw new PCRE2Error("PCRE2 pattern was destroyed");
-              const input = writeBinary(value);
+              const input = writeMatchInput(value);
               try {
                 for (let size = SCRATCH_OUTPUT_SIZE; size <= 8 * 1024 * 1024; size *= 2) {
                   const ownedOutput = size > SCRATCH_OUTPUT_SIZE;

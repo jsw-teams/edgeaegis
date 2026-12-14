@@ -8,6 +8,9 @@ export class PCRE2Error extends Error {
 }
 const SCRATCH_INPUT_SIZE = 4096;
 const SCRATCH_OUTPUT_SIZE = 16384;
+const MATCH_INPUT_CACHE_LIMIT = 2 * 1024 * 1024;
+const MATCH_INPUT_CACHE_MAX_ENTRIES = 4;
+const MATCH_INPUT_CACHE_MAX_BYTES = 4 * 1024 * 1024;
 /** Pass a statically imported WebAssembly.Module in Workers; bytes also work in Node.js. */
 export async function createPCRE2Backend(module, { matchLimit = 100_000, depthLimit = 1_000, memoryLimit = 64 * 1024 * 1024 } = {}) {
     if (![matchLimit, depthLimit, memoryLimit].every((n) => Number.isSafeInteger(n) && n > 0))
@@ -57,9 +60,16 @@ export async function createPCRE2Backend(module, { matchLimit = 100_000, depthLi
     }
     // Reusable scratch buffers eliminate 2x malloc/free per regex evaluation on Cloudflare Workers.
     const scratchInputPtr = allocate(SCRATCH_INPUT_SIZE + 1);
+    const scratchMatchInputPtr = allocate(SCRATCH_INPUT_SIZE + 1);
     const scratchOutputPtr = allocate(SCRATCH_OUTPUT_SIZE);
     const scratchInfoPtr = allocate(256);
     const scratchOffsetPtr = allocate(4);
+    let cachedMatchValue;
+    let cachedMatchPtr = 0;
+    let cachedMatchLength = 0;
+    let cachedMatchOwned = false;
+    const cachedLargeMatchInputs = new Map();
+    let cachedLargeMatchInputBytes = 0;
     function textAt(ptr, capacity) {
         const bytes = mem().subarray(ptr, ptr + capacity);
         const nul = bytes.indexOf(0);
@@ -84,6 +94,54 @@ export async function createPCRE2Backend(module, { matchLimit = 100_000, depthLi
         view[ptr + length] = 0;
         return { ptr, length, owned };
     }
+    function writeMatchInput(value) {
+        const length = value.length;
+        if (length > SCRATCH_INPUT_SIZE) {
+            const cached = cachedLargeMatchInputs.get(value);
+            if (cached)
+                return { ...cached, owned: false };
+            if (length <= MATCH_INPUT_CACHE_LIMIT &&
+                cachedLargeMatchInputs.size < MATCH_INPUT_CACHE_MAX_ENTRIES &&
+                cachedLargeMatchInputBytes + length <= MATCH_INPUT_CACHE_MAX_BYTES) {
+                const ptr = allocate(length + 1);
+                const view = mem();
+                for (let i = 0; i < length; i++) {
+                    const code = value.charCodeAt(i);
+                    if (code > 255) {
+                        exports.free(ptr);
+                        throw new Error("SecLang byte string contains a non-byte character");
+                    }
+                    view[ptr + i] = code;
+                }
+                view[ptr + length] = 0;
+                cachedLargeMatchInputs.set(value, { ptr, length });
+                cachedLargeMatchInputBytes += length;
+                return { ptr, length, owned: false };
+            }
+            return writeBinary(value);
+        }
+        if (value === cachedMatchValue)
+            return { ptr: cachedMatchPtr, length: cachedMatchLength, owned: false };
+        cachedMatchValue = undefined;
+        cachedMatchPtr = 0;
+        cachedMatchLength = 0;
+        cachedMatchOwned = false;
+        const ptr = scratchMatchInputPtr;
+        const view = mem();
+        for (let i = 0; i < length; i++) {
+            const code = value.charCodeAt(i);
+            if (code > 255) {
+                throw new Error("SecLang byte string contains a non-byte character");
+            }
+            view[ptr + i] = code;
+        }
+        view[ptr + length] = 0;
+        cachedMatchValue = value;
+        cachedMatchPtr = ptr;
+        cachedMatchLength = length;
+        cachedMatchOwned = false;
+        return { ptr, length, owned: false };
+    }
     function writePattern(value, binary = false) {
         if (binary)
             return writeBinary(value);
@@ -96,6 +154,18 @@ export async function createPCRE2Backend(module, { matchLimit = 100_000, depthLi
         return { ptr, length: bytes.length, owned };
     }
     return {
+        reset() {
+            if (cachedMatchOwned)
+                exports.free(cachedMatchPtr);
+            for (const { ptr } of cachedLargeMatchInputs.values())
+                exports.free(ptr);
+            cachedLargeMatchInputs.clear();
+            cachedLargeMatchInputBytes = 0;
+            cachedMatchValue = undefined;
+            cachedMatchPtr = 0;
+            cachedMatchLength = 0;
+            cachedMatchOwned = false;
+        },
         compile(pattern, { binary = false } = {}) {
             const encoded = writePattern(pattern, binary);
             let ptr = 0;
@@ -121,6 +191,25 @@ export async function createPCRE2Backend(module, { matchLimit = 100_000, depthLi
             }
             return {
                 groupCount: () => count,
+                test(value) {
+                    if (!ptr)
+                        throw new PCRE2Error("PCRE2 pattern was destroyed");
+                    const input = writeMatchInput(value);
+                    try {
+                        const rc = exports.pcre2_wasm_match(ptr, input.ptr, input.length, scratchOutputPtr, SCRATCH_OUTPUT_SIZE, matchLimit, depthLimit, 0, 0, 0, 0);
+                        if (rc === -999)
+                            return true;
+                        if (rc < -2) {
+                            exports.pcre2_wasm_error_message(rc, scratchOutputPtr, SCRATCH_OUTPUT_SIZE);
+                            throw new PCRE2Error(`PCRE2 match: ${textAt(scratchOutputPtr, SCRATCH_OUTPUT_SIZE)}`, rc);
+                        }
+                        return rc > 0;
+                    }
+                    finally {
+                        if (input.owned)
+                            exports.free(input.ptr);
+                    }
+                },
                 destroy() {
                     if (ptr)
                         exports.pcre2_wasm_free(ptr);
@@ -132,7 +221,7 @@ export async function createPCRE2Backend(module, { matchLimit = 100_000, depthLi
                         find() {
                             if (!ptr)
                                 throw new PCRE2Error("PCRE2 pattern was destroyed");
-                            const input = writeBinary(value);
+                            const input = writeMatchInput(value);
                             try {
                                 for (let size = SCRATCH_OUTPUT_SIZE; size <= 8 * 1024 * 1024; size *= 2) {
                                     const ownedOutput = size > SCRATCH_OUTPUT_SIZE;

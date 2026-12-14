@@ -68,7 +68,7 @@ npm run rules:sync
 
 This resolves the current upstream release, verifies every downloaded Git blob, compiles every source rule in strict mode, and checks representative inbound and outbound attacks before atomically replacing the checked-in bundle. Transient network errors receive a bounded retry with a timeout and backoff. A failed fetch or validation leaves the last verified bundle in place.
 
-The GitHub Actions workflow repeats the full CRS, real `workerd` runtime, and Cloudflare build checks on pushes and pull requests. On `main`, it checks for upstream releases every six hours and commits only a bundle that passed those checks.
+Rule synchronization is manual. Run the commands above after an upstream release and review the generated bundle; eligible changes pushed to `main` are verified and published by `.github/workflows/publish.yml` using npm trusted publishing. There is no scheduled rule-sync workflow.
 
 ## Static error pages
 

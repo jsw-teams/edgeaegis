@@ -127,6 +127,7 @@ const OPERATOR_NAMES = new Set([
   "validateutf8encoding",
 ]);
 const TRANSFORM_NAMES = new Set(Object.keys(transformations));
+const REGEX_META = new Set(["\\", "^", "$", ".", "*", "+", "?", "(", ")", "[", "]", "{", "}", "|"]);
 const BYTE_COLLECTIONS = new Set([
   "ARGS",
   "ARGS_NAMES",
@@ -449,6 +450,7 @@ function compileActionSet(actions) {
     }
   }
   if (data.transformations.length > 24) throw new Error("Too many transforms");
+  data.transformationKey = data.transformations.join("\0");
   return data;
 }
 
@@ -500,6 +502,7 @@ export function compileSecLang(
     ...phraseFiles,
   };
   const resources = new Set();
+  const regexCache = new Map<string, SecLangRegex>();
   if (typeof now !== "function") throw new Error("Invalid SecLang clock");
   const collections = new CollectionStore(now);
   let disposed = false;
@@ -508,41 +511,53 @@ export function compileSecLang(
     regexBackend = {
       untracked: underlying,
       compile(pattern, options) {
+        const key = `${options?.binary ? "b" : "t"}\0${pattern}`;
+        const cached = regexCache.get(key);
+        if (cached) return cached;
+        let result: SecLangRegex;
         if (!lazyRegex) {
-          const regex = underlying.compile(pattern, options);
-          resources.add(regex);
-          return regex;
+          result = underlying.compile(pattern, options);
+          resources.add(result);
+        } else {
+          let compiled: SecLangRegex | undefined;
+          let destroyed = false;
+          const ensure = () => {
+            if (destroyed || disposed) throw new Error("PCRE2 pattern was destroyed");
+            if (!compiled) compiled = underlying.compile(pattern, options);
+            return compiled;
+          };
+          result = {
+            test(value) {
+              const regex = ensure();
+              return typeof regex.test === "function" ? regex.test(value) : regex.matcher(value).find();
+            },
+            matcher(value) {
+              return ensure().matcher(value);
+            },
+            groupCount() {
+              return ensure().groupCount();
+            },
+            destroy() {
+              destroyed = true;
+              compiled?.destroy?.();
+              compiled = undefined;
+            },
+          };
+          resources.add(result);
         }
-        let compiled: SecLangRegex | undefined;
-        let destroyed = false;
-        const ensure = () => {
-          if (destroyed || disposed) throw new Error("PCRE2 pattern was destroyed");
-          if (!compiled) {
-            compiled = underlying.compile(pattern, options);
-          }
-          return compiled;
-        };
-        const lazy: SecLangRegex = {
-          matcher(value) {
-            return ensure().matcher(value);
-          },
-          groupCount() {
-            return ensure().groupCount();
-          },
-          destroy() {
-            destroyed = true;
-            compiled?.destroy?.();
-            compiled = undefined;
-          },
-        };
-        resources.add(lazy);
-        return lazy;
+        regexCache.set(key, result);
+        return result;
+      },
+      reset() {
+        underlying.reset?.();
       },
     };
   }
   const dispose = () => {
     for (const regex of resources) regex.destroy?.();
+    regexBackend?.reset?.();
     resources.clear();
+    regexCache.clear();
     collections.clear();
     disposed = true;
   };
@@ -791,14 +806,33 @@ export function compileSecLang(
     settings,
     now,
     collections,
+    clearExecutionCaches: () => regexBackend?.reset?.(),
     dispose,
     get disposed() {
       return disposed;
     },
   };
 }
-function transformed(value, transforms, context) {
-  return transform(String(value), transforms, context.program.unicodeMap);
+function transformed(value, transforms, context, cache, cacheKey) {
+  const input = String(value);
+  if (input.length > 16 * 1024 || !cache)
+    return transform(input, transforms, context.program.unicodeMap);
+  const key = cacheKey ?? transforms.join("\0");
+  const cached = cache.values.get(input)?.get(key);
+  if (cached !== undefined) return cached;
+  const result = transform(input, transforms, context.program.unicodeMap);
+  const size = input.length + result.length;
+  if (cache.entries < 256 && cache.characters + size <= 256 * 1024) {
+    let pipelines = cache.values.get(input);
+    if (!pipelines) {
+      pipelines = new Map();
+      cache.values.set(input, pipelines);
+    }
+    pipelines.set(key, result);
+    cache.entries++;
+    cache.characters += size;
+  }
+  return result;
 }
 function values(selector, request, tx, phase, context = {}) {
   if (selector.name === "TX") {
@@ -813,10 +847,13 @@ function values(selector, request, tx, phase, context = {}) {
     const entries = [...tx].map(([key, value]) => [key, String(value)]);
     return selector.key === undefined
       ? entries
-      : entries.filter(([key]) => selectorKeyMatches(selector, key));
+      : entries.filter(([key]) => selectorKeyMatches(selector, key, context));
   }
   context.url ??= new URL(request.url);
-  context.headers ??= new Headers(request.headers ?? {});
+  context.headers ??=
+    request.headers && typeof request.headers.entries === "function"
+      ? request.headers
+      : new Headers(request.headers ?? {});
   context.target ??=
     request.rawTarget ?? (/^https?:\/\/[^/?#]+([^#]*)/i.exec(request.url)?.[1] || "/");
   const target = context.target;
@@ -945,21 +982,22 @@ function values(selector, request, tx, phase, context = {}) {
       return body?.xml
         ? xmlValues(body.xml, selector.key ?? "/*").map(([k, v]) => [k, utf8Bytes(v)])
         : [];
-    case "RESPONSE_BODY":
-      entries =
+    case "RESPONSE_BODY": {
+      const available =
         phase >= 4 &&
         context.responseBodyAccess !== false &&
-        (request.responseBody !== undefined || request.responseBodyBytes !== undefined)
-          ? [
-              [
-                "RESPONSE_BODY",
-                request.responseBodyBytes
-                  ? fromOctets(request.responseBodyBytes)
-                  : utf8Bytes(request.responseBody),
-              ],
-            ]
-          : [];
+        (request.responseBody !== undefined || request.responseBodyBytes !== undefined);
+      if (available) {
+                const executionCache = context.executionCache;
+                executionCache.responseBodyText ??= request.responseBodyBytes
+                    ? fromOctets(request.responseBodyBytes)
+                    : utf8Bytes(request.responseBody);
+                entries = [["RESPONSE_BODY", executionCache.responseBodyText]];
+      } else {
+        entries = [];
+      }
       break;
+    }
     case "RESPONSE_STATUS":
       entries =
         phase >= 3 && request.responseStatus !== undefined
@@ -998,21 +1036,22 @@ function values(selector, request, tx, phase, context = {}) {
       context.headerNames ??= [...headers.keys()].map((v) => [v, v]);
       entries = context.headerNames;
       break;
-    case "REQUEST_BODY":
-      entries =
+    case "REQUEST_BODY": {
+      const available =
         phase >= 2 &&
         context.requestBodyAccess !== false &&
-        ((processor !== "" && processor !== "MULTIPART") || context.forceBody)
-          ? [
-              [
-                "REQUEST_BODY",
-                request.bodyBytes
-                  ? fromOctets(request.bodyBytes)
-                  : utf8Bytes(request.bodyText ?? ""),
-              ],
-            ]
-          : [];
+        ((processor !== "" && processor !== "MULTIPART") || context.forceBody);
+      if (available) {
+                const executionCache = context.executionCache;
+                executionCache.requestBodyText ??= request.bodyBytes
+                    ? fromOctets(request.bodyBytes)
+                    : utf8Bytes(request.bodyText ?? "");
+                entries = [["REQUEST_BODY", executionCache.requestBodyText]];
+      } else {
+        entries = [];
+      }
       break;
+    }
     case "ARGS":
       if (!postArgs.length) entries = getArgs;
       else if (!getArgs.length) entries = postArgs;
@@ -1098,16 +1137,83 @@ function values(selector, request, tx, phase, context = {}) {
       break;
   }
   if (selector.key !== undefined)
-    entries = entries.filter(([k]) => selectorKeyMatches(selector, k));
+    entries = entries.filter(([k]) => selectorKeyMatches(selector, k, context));
   if (!BYTE_COLLECTIONS.has(selector.name) && selector.name !== "RESPONSE_HEADERS")
     entries = entries.map(([key, value]) => [key, utf8Bytes(String(value))]);
   return entries;
 }
-function selectorKeyMatches(selector, key) {
+function selectorKeyMatches(selector, key, context) {
   if (selector.key === undefined) return true;
-  if (selector.keyRegex) return selector.keyRegex.matcher(key).find();
+  if (selector.keyRegex) return regexTest(selector.keyRegex, key, context);
   selector.foldedKey ??= asciiLower(utf8Bytes(selector.key));
   return asciiLower(key) === selector.foldedKey;
+}
+function regexTest(regex, value, context, pattern) {
+  const results = context?.executionCache?.regexResults;
+  const cached = results?.get(regex);
+  if (cached?.value === value) return cached.result;
+  let result;
+  switch (pattern) {
+    case "\\S":
+      result = /[^\x09-\x0d\x20]/.test(value);
+      break;
+    case "\\s":
+      result = /[\x09-\x0d\x20]/.test(value);
+      break;
+    case "/":
+      result = value.includes("/");
+      break;
+    case "^.*$":
+      result = true;
+      break;
+    case ".":
+    case "^.+$":
+      result = value.length > 0;
+      break;
+    case "^.$":
+      result = value.length === 1;
+      break;
+    case "^$":
+      result = value.length === 0;
+      break;
+    case "^OPTIONS$":
+      result = value === "OPTIONS";
+      break;
+    case "^(?:GET|HEAD)$":
+      result = value === "GET" || value === "HEAD";
+      break;
+    case "[\\n\\r]":
+      result = value.includes("\n") || value.includes("\r");
+      break;
+    case "(?:URLENCODED|MULTIPART|XML|JSON)":
+      result =
+        value.includes("URLENCODED") ||
+        value.includes("MULTIPART") ||
+        value.includes("XML") ||
+        value.includes("JSON");
+      break;
+    default:
+      if (pattern?.startsWith("^") && pattern.endsWith("$")) {
+        const literal = pattern.slice(1, -1);
+        result = isLiteralRegex(literal)
+          ? value === literal
+          : typeof regex.test === "function"
+            ? regex.test(value)
+            : regex.matcher(value).find();
+      } else if (pattern !== undefined && isLiteralRegex(pattern)) {
+        result = value.includes(pattern);
+      } else {
+        result = typeof regex.test === "function" ? regex.test(value) : regex.matcher(value).find();
+      }
+  }
+  results?.set(regex, { value, result });
+  return result;
+}
+function isLiteralRegex(pattern) {
+  for (let i = 0; i < pattern.length; i++) {
+    if (pattern.charCodeAt(i) > 0x7f || REGEX_META.has(pattern[i])) return false;
+  }
+  return true;
 }
 function getValues(selectors, request, tx, phase, context) {
   if (context.excludedTargets?.length) selectors = [...selectors, ...context.excludedTargets];
@@ -1120,7 +1226,7 @@ function getValues(selectors, request, tx, phase, context) {
       entries = entries.filter(([key]) => {
         const excluded = selectors.some(
           (negative) =>
-            negative.negative && negative.name === item.name && selectorKeyMatches(negative, key),
+            negative.negative && negative.name === item.name && selectorKeyMatches(negative, key, context),
         );
         return !excluded;
       });
@@ -1181,7 +1287,7 @@ function compares(value, condition, tx, context) {
       }
     }
     case "rx":
-      return regex.matcher(value).find();
+      return regexTest(regex, value, context, condition.dynamic ? undefined : condition.operand);
     case "pm":
     case "pmfromfile":
       return condition.phraseMatcher.test(asciiLower(value));
@@ -1198,7 +1304,7 @@ function compares(value, condition, tx, context) {
   }
   return false;
 }
-function match(step, request, tx, phase, context) {
+function match(step, request, tx, phase, context, transformCache) {
   if (step.unconditional) {
     applyEffects(step.actions, tx, context);
     return true;
@@ -1259,13 +1365,18 @@ function match(step, request, tx, phase, context) {
   for (let s = 0; s < source.length; s++) {
     const [name, raw] = source[s];
     if (!isMulti) {
-      evaluate(name, hasTransforms ? transformed(raw, transforms, context) : raw);
+      evaluate(
+        name,
+        hasTransforms
+          ? transformed(raw, transforms, context, transformCache, step.actions.transformationKey)
+          : raw,
+      );
       continue;
     }
     let value = raw;
     evaluate(name, value);
     for (let t = 0; t < transforms.length; t++) {
-      const next = transformed(value, [transforms[t]], context);
+      const next = transformed(value, [transforms[t]], context, transformCache, transforms[t]);
       if (next !== value) evaluate(name, next);
       value = next;
     }
@@ -1514,6 +1625,14 @@ export function executeSecLang(
   if (requestBodyAccess === false) context.requestBodyAccess = false;
   context.request = request;
   context.program = program;
+  const previousExecutionCache = context.executionCache;
+  context.executionCache = {
+    requestBodyText: undefined,
+    responseBodyText: undefined,
+    regexResults: new WeakMap(),
+  };
+  const transformCache = { values: new Map(), entries: 0, characters: 0 };
+  try {
   program.collections.refresh(context.txRecord);
   for (const record of context.collectionRecords.values()) program.collections.refresh(record);
   let blocked = false;
@@ -1588,7 +1707,10 @@ export function executeSecLang(
         allMatched = true;
       while (current) {
         const effectivePhase = current.actions.phase ?? rule.actions.phase;
-        if (effectivePhase !== phase || !match(current, request, tx, phase, context)) {
+        if (
+          effectivePhase !== phase ||
+          !match(current, request, tx, phase, context, transformCache)
+        ) {
           allMatched = false;
           break;
         }
@@ -1642,7 +1764,7 @@ export function executeSecLang(
     score >= anomalyThreshold
   )
     blocked = true;
-  return {
+  const result = {
     blocked,
     status: blocked ? status : 200,
     matched,
@@ -1651,4 +1773,10 @@ export function executeSecLang(
     tx: Object.fromEntries(tx),
     transaction: context,
   };
+  return result;
+  } finally {
+    if (previousExecutionCache === undefined) delete context.executionCache;
+    else context.executionCache = previousExecutionCache;
+    program.clearExecutionCaches?.();
+  }
 }
