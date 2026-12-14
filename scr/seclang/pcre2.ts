@@ -15,9 +15,11 @@ type Exports = {
   memory: WebAssembly.Memory;
   malloc(size: number): number;
   free(pointer: number): void;
-  __wasm_call_ctors(): void;
+  __wasm_call_ctors?(): void;
+  _initialize?(): void;
   pcre2_wasm_compile(...args: number[]): number;
   pcre2_wasm_match(...args: number[]): number;
+  pcre2_wasm_test?(...args: number[]): number;
   pcre2_wasm_free(pointer: number): void;
   pcre2_wasm_pattern_info(...args: number[]): number;
   pcre2_wasm_error_message(...args: number[]): number;
@@ -36,7 +38,7 @@ export class PCRE2Error extends Error {
 const SCRATCH_INPUT_SIZE = 4096;
 const SCRATCH_OUTPUT_SIZE = 16384;
 const MATCH_INPUT_CACHE_LIMIT = 2 * 1024 * 1024;
-const MATCH_INPUT_CACHE_MAX_ENTRIES = 4;
+const MATCH_INPUT_CACHE_MAX_ENTRIES = 16;
 const MATCH_INPUT_CACHE_MAX_BYTES = 4 * 1024 * 1024;
 
 /** Pass a statically imported WebAssembly.Module in Workers; bytes also work in Node.js. */
@@ -61,6 +63,7 @@ export async function createPCRE2Backend(
           return 0;
         }
       },
+      emscripten_notify_memory_growth() {},
     },
   };
   const loaded = await WebAssembly.instantiate(module as WebAssembly.Module, imports);
@@ -71,7 +74,8 @@ export async function createPCRE2Backend(
   exports = instance.exports as unknown as Exports;
   if (exports.memory.buffer.byteLength > memoryLimit)
     throw new Error("PCRE2 memory limit too small");
-  exports.__wasm_call_ctors();
+  if (exports.__wasm_call_ctors) exports.__wasm_call_ctors();
+  else if (exports._initialize) exports._initialize();
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
 
@@ -88,6 +92,28 @@ export async function createPCRE2Backend(
     const ptr = exports.malloc(size);
     if (!ptr) throw new PCRE2Error("PCRE2 allocation failed");
     return ptr;
+  }
+
+  function writeByteString(value: string, ptr: number, length: number) {
+    const view = mem();
+    if (length < 256) {
+      for (let i = 0; i < length; i++) {
+        const code = value.charCodeAt(i);
+        if (code > 255) throw new Error("SecLang byte string contains a non-byte character");
+        view[ptr + i] = code;
+      }
+      view[ptr + length] = 0;
+      return;
+    }
+    const encoded = encoder.encodeInto(value, view.subarray(ptr, ptr + length));
+    if (encoded.read !== length || encoded.written !== length) {
+      for (let i = 0; i < length; i++) {
+        const code = value.charCodeAt(i);
+        if (code > 255) throw new Error("SecLang byte string contains a non-byte character");
+        view[ptr + i] = code;
+      }
+    }
+    view[ptr + length] = 0;
   }
 
   // Reusable scratch buffers eliminate 2x malloc/free per regex evaluation on Cloudflare Workers.
@@ -114,16 +140,12 @@ export async function createPCRE2Backend(
     const length = value.length;
     const owned = length > SCRATCH_INPUT_SIZE;
     const ptr = owned ? allocate(length + 1) : scratchInputPtr;
-    const view = mem();
-    for (let i = 0; i < length; i++) {
-      const code = value.charCodeAt(i);
-      if (code > 255) {
-        if (owned) exports.free(ptr);
-        throw new Error("SecLang byte string contains a non-byte character");
-      }
-      view[ptr + i] = code;
+    try {
+      writeByteString(value, ptr, length);
+    } catch (error) {
+      if (owned) exports.free(ptr);
+      throw error;
     }
-    view[ptr + length] = 0;
     return { ptr, length, owned };
   }
 
@@ -131,23 +153,33 @@ export async function createPCRE2Backend(
     const length = value.length;
     if (length > SCRATCH_INPUT_SIZE) {
       const cached = cachedLargeMatchInputs.get(value);
-      if (cached) return { ...cached, owned: false };
+      if (cached) {
+        cachedLargeMatchInputs.delete(value);
+        cachedLargeMatchInputs.set(value, cached);
+        return { ...cached, owned: false };
+      }
       if (
         length <= MATCH_INPUT_CACHE_LIMIT &&
-        cachedLargeMatchInputs.size < MATCH_INPUT_CACHE_MAX_ENTRIES &&
-        cachedLargeMatchInputBytes + length <= MATCH_INPUT_CACHE_MAX_BYTES
+        length <= MATCH_INPUT_CACHE_MAX_BYTES
       ) {
-        const ptr = allocate(length + 1);
-        const view = mem();
-        for (let i = 0; i < length; i++) {
-          const code = value.charCodeAt(i);
-          if (code > 255) {
-            exports.free(ptr);
-            throw new Error("SecLang byte string contains a non-byte character");
-          }
-          view[ptr + i] = code;
+        while (
+          cachedLargeMatchInputs.size >= MATCH_INPUT_CACHE_MAX_ENTRIES ||
+          cachedLargeMatchInputBytes + length > MATCH_INPUT_CACHE_MAX_BYTES
+        ) {
+          const oldest = cachedLargeMatchInputs.keys().next().value;
+          if (oldest === undefined) break;
+          const entry = cachedLargeMatchInputs.get(oldest)!;
+          cachedLargeMatchInputs.delete(oldest);
+          cachedLargeMatchInputBytes -= entry.length;
+          exports.free(entry.ptr);
         }
-        view[ptr + length] = 0;
+        const ptr = allocate(length + 1);
+        try {
+          writeByteString(value, ptr, length);
+        } catch (error) {
+          exports.free(ptr);
+          throw error;
+        }
         cachedLargeMatchInputs.set(value, { ptr, length });
         cachedLargeMatchInputBytes += length;
         return { ptr, length, owned: false };
@@ -162,15 +194,7 @@ export async function createPCRE2Backend(
     cachedMatchOwned = false;
 
     const ptr = scratchMatchInputPtr;
-    const view = mem();
-    for (let i = 0; i < length; i++) {
-      const code = value.charCodeAt(i);
-      if (code > 255) {
-        throw new Error("SecLang byte string contains a non-byte character");
-      }
-      view[ptr + i] = code;
-    }
-    view[ptr + length] = 0;
+    writeByteString(value, ptr, length);
     cachedMatchValue = value;
     cachedMatchPtr = ptr;
     cachedMatchLength = length;
@@ -232,19 +256,21 @@ export async function createPCRE2Backend(
           if (!ptr) throw new PCRE2Error("PCRE2 pattern was destroyed");
           const input = writeMatchInput(value);
           try {
-            const rc = exports.pcre2_wasm_match(
-              ptr,
-              input.ptr,
-              input.length,
-              scratchOutputPtr,
-              SCRATCH_OUTPUT_SIZE,
-              matchLimit,
-              depthLimit,
-              0,
-              0,
-              0,
-              0,
-            );
+            const rc = exports.pcre2_wasm_test
+              ? exports.pcre2_wasm_test(ptr, input.ptr, input.length, matchLimit, depthLimit)
+              : exports.pcre2_wasm_match(
+                  ptr,
+                  input.ptr,
+                  input.length,
+                  scratchOutputPtr,
+                  SCRATCH_OUTPUT_SIZE,
+                  matchLimit,
+                  depthLimit,
+                  0,
+                  0,
+                  0,
+                  0,
+                );
             if (rc === -999) return true;
             if (rc < -2) {
               exports.pcre2_wasm_error_message(rc, scratchOutputPtr, SCRATCH_OUTPUT_SIZE);

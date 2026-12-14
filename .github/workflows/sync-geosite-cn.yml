@@ -1,0 +1,60 @@
+name: Sync V2Fly China domain list
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/sync-geosite-cn.yml
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-geosite-cn-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'jsw-teams/edgeaegis'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: true
+      - uses: actions/checkout@v7
+        with:
+          repository: v2fly/domain-list-community
+          path: domain-list-community
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: domain-list-community/go.mod
+          cache: false
+      - name: Export the flattened geosite:cn rules
+        working-directory: domain-list-community
+        env:
+          OUTPUT_DIR: ${{ runner.temp }}/geosite-cn
+        run: |
+          mkdir -p "$OUTPUT_DIR"
+          go run . --exportlists=cn --outputdir="$OUTPUT_DIR"
+          test -s "$OUTPUT_DIR/cn.txt"
+          test "$(wc -l < "$OUTPUT_DIR/cn.txt")" -gt 100
+          install -m 0644 "$OUTPUT_DIR/cn.txt" "$GITHUB_WORKSPACE/rules/geosite-cn.txt"
+          git -C "$GITHUB_WORKSPACE" diff --check
+      - name: Commit the list when it changes
+        run: |
+          git add -- rules/geosite-cn.txt
+          if git diff --cached --quiet -- rules/geosite-cn.txt; then
+            echo 'No geosite:cn changes.'
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git diff --cached --check
+          git commit -m 'chore(dns): sync V2Fly geosite cn'
+          git push origin HEAD:main

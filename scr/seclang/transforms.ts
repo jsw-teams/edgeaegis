@@ -1,5 +1,5 @@
 import { sha1 } from "./sha1.js";
-import { octets } from "./bytes.js";
+import { asciiLower, octets } from "./bytes.js";
 import { defaultUnicodeMap } from "./unicode.js";
 
 const whitespace = /[\t\n\v\f\r ]/g;
@@ -148,13 +148,15 @@ export const transformations: Record<string, (value: string) => string> = {
   normalisepath: normalizePath,
   normalizepathwin: (s) => normalizePath(s.includes("\\") ? s.replace(/\\/g, "/") : s),
   normalisepathwin: (s) => normalizePath(s.includes("\\") ? s.replace(/\\/g, "/") : s),
-  cmdline: (s) =>
-    s
+  cmdline: (s) => {
+    if (!/[\\"'^,;\t\n\v\f\r ]/.test(s)) return asciiLower(s);
+    return s
       .replace(/[\\"'^]/g, "")
       .replace(/[,;]/g, " ")
       .replace(/[\t\n\v\f\r ]+/g, " ")
       .replace(/ *([/(])/g, "$1")
-      .replace(/[A-Z]+/g, (part) => part.toLowerCase()),
+      .replace(/[A-Z]+/g, (part) => part.toLowerCase());
+  },
   removecommentschar: (s) =>
     s.includes("/*") || s.includes("*/") || s.includes("--") || s.includes("#")
       ? s.replace(/\/\*|\*\/|--|#/g, "")
@@ -165,14 +167,7 @@ export const transformations: Record<string, (value: string) => string> = {
       ? s.replace(/\/\*[\s\S]*?(?:\*\/|$)|<!--[\s\S]*?(?:-->|$)|--[^\r\n]*|#[^\r\n]*/g, "")
       : s,
   utf8tounicode: (s) => {
-    let hasHigh = false;
-    for (let i = 0; i < s.length; i++) {
-      if (s.charCodeAt(i) >= 128) {
-        hasHigh = true;
-        break;
-      }
-    }
-    if (!hasHigh) return s;
+    if (!/[^\x00-\x7f]/.test(s)) return s;
     const bytes = octets(s);
     let result = "";
     for (let i = 0; i < bytes.length; i++) {

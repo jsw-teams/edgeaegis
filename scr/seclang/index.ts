@@ -8,6 +8,7 @@
 import { isIpInCidr, parseCidr, parseIp } from "../../src/ip-address.js";
 import { bodyProcessor, parseBody, xmlValues } from "./body.js";
 import { asciiLower, formEntries, fromOctets, octets, utf8Bytes } from "./bytes.js";
+import { compileFastRegex, type FastRegex } from "./regex-fast.js";
 import type { InjectionDetectors } from "./libinjection.js";
 import type { SecLangRegex, SecLangRegexBackend } from "./pcre2.js";
 import { createPhraseMatcher } from "./pm.js";
@@ -245,9 +246,12 @@ function compileSelector(text, regexBackend) {
     if (!VARIABLES.has(name)) throw new Error(`Unsupported variable collection: ${name}`);
     if (key?.includes("%{")) throw new Error("Dynamic selector macros are not supported");
     let keyRegex: SecLangRegex | undefined;
+    let keyFastRegex: FastRegex | undefined;
     if (name !== "XML" && key?.startsWith("/") && key.endsWith("/")) {
       if (!regexBackend) throw new Error("Regex selectors require the PCRE2 backend");
-      keyRegex = regexBackend.compile(`(?i)${key.slice(1, -1)}`);
+      const pattern = `(?i)${key.slice(1, -1)}`;
+      keyRegex = regexBackend.compile(pattern);
+      keyFastRegex = compileFastRegex(pattern);
     }
     selectors.push({
       negative,
@@ -255,6 +259,7 @@ function compileSelector(text, regexBackend) {
       name,
       key,
       keyRegex,
+      keyFastRegex,
       foldedKey: key === undefined ? undefined : asciiLower(utf8Bytes(key)),
     });
   }
@@ -277,6 +282,7 @@ function compileOperator(text, phraseFiles, regexBackend, detectors, fileName) {
     validateMacros(operand);
   }
   let regex: SecLangRegex | undefined;
+  const fastRegex = op === "rx" && !dynamic ? compileFastRegex(operand, phraseFiles) : undefined;
   if (op === "rx" && !regexBackend) throw new Error("Regex operators require the PCRE2 backend");
   if (op === "rx" && !dynamic) {
     try {
@@ -327,6 +333,7 @@ function compileOperator(text, phraseFiles, regexBackend, detectors, fileName) {
     operand: utf8Bytes(operand),
     negated,
     regex,
+    fastRegex,
     phrases: loweredPhrases,
     phraseMatcher,
     dynamic,
@@ -879,12 +886,16 @@ function values(selector, request, tx, phase, context = {}) {
     context.bodyParseError = false;
     context.bodyErrorMessage = "";
     try {
+      const bodyByteString = request.bodyBytes
+        ? (context.executionCache.requestBodyText ??= fromOctets(request.bodyBytes))
+        : undefined;
       context.body = parseBody(
         request.bodyText ?? "",
         headers,
         processor,
         request.bodyBytes,
         context.program?.requestBodyLimit,
+        bodyByteString,
       );
     } catch {
       context.bodyParseError = true;
@@ -1144,14 +1155,24 @@ function values(selector, request, tx, phase, context = {}) {
 }
 function selectorKeyMatches(selector, key, context) {
   if (selector.key === undefined) return true;
-  if (selector.keyRegex) return regexTest(selector.keyRegex, key, context);
+  if (selector.keyRegex)
+    return regexTest(selector.keyRegex, key, context, undefined, selector.keyFastRegex);
   selector.foldedKey ??= asciiLower(utf8Bytes(selector.key));
   return asciiLower(key) === selector.foldedKey;
 }
-function regexTest(regex, value, context, pattern) {
-  const results = context?.executionCache?.regexResults;
+function regexTest(regex, value, context, pattern, fastRegex) {
+  const executionCache = context?.executionCache;
+  const results = executionCache?.regexResults;
   const cached = results?.get(regex);
   if (cached?.value === value) return cached.result;
+  if (cached?.history?.has(value)) {
+    const result = cached.history.get(value);
+    cached.history.delete(value);
+    cached.history.set(cached.value, cached.result);
+    cached.value = value;
+    cached.result = result;
+    return result;
+  }
   let result;
   switch (pattern) {
     case "\\S":
@@ -1193,7 +1214,10 @@ function regexTest(regex, value, context, pattern) {
         value.includes("JSON");
       break;
     default:
-      if (pattern?.startsWith("^") && pattern.endsWith("$")) {
+      const fastResult = fastRegex?.test(value);
+      if (fastResult !== undefined) {
+        result = fastResult;
+      } else if (pattern?.startsWith("^") && pattern.endsWith("$")) {
         const literal = pattern.slice(1, -1);
         result = isLiteralRegex(literal)
           ? value === literal
@@ -1206,7 +1230,25 @@ function regexTest(regex, value, context, pattern) {
         result = typeof regex.test === "function" ? regex.test(value) : regex.matcher(value).find();
       }
   }
-  results?.set(regex, { value, result });
+  if (results) {
+    let history = cached?.history;
+    if (
+      cached &&
+      cached.value !== value &&
+      cached.value.length <= 16 * 1024 &&
+      executionCache.regexResultHistoryEntries < 512 &&
+      executionCache.regexResultHistoryCharacters + cached.value.length <= 256 * 1024
+    ) {
+      history ??= new Map();
+      if (!history.has(cached.value)) {
+        history.set(cached.value, cached.result);
+        executionCache.regexResultHistoryEntries++;
+        executionCache.regexResultHistoryCharacters += cached.value.length;
+        if (history.size > 4) history.delete(history.keys().next().value);
+      }
+    }
+    results.set(regex, { value, result, history });
+  }
   return result;
 }
 function isLiteralRegex(pattern) {
@@ -1287,7 +1329,13 @@ function compares(value, condition, tx, context) {
       }
     }
     case "rx":
-      return regexTest(regex, value, context, condition.dynamic ? undefined : condition.operand);
+      return regexTest(
+        regex,
+        value,
+        context,
+        condition.dynamic ? undefined : condition.operand,
+        condition.fastRegex,
+      );
     case "pm":
     case "pmfromfile":
       return condition.phraseMatcher.test(asciiLower(value));
@@ -1329,8 +1377,17 @@ function match(step, request, tx, phase, context, transformCache) {
       let matcher = null;
       let capture: string | undefined;
       if (step.actions.capture && op.op === "rx") {
-        matcher = condition.regex.matcher(value);
-        result = matcher.find();
+        result = regexTest(
+          condition.regex,
+          value,
+          context,
+          condition.dynamic ? undefined : condition.operand,
+          condition.fastRegex,
+        );
+        if (result) {
+          matcher = condition.regex.matcher(value);
+          result = matcher.find();
+        }
       } else if (op.op === "detectsqli") {
         const detected = op.detectors.sqli(value);
         result = detected.matched;
@@ -1630,6 +1687,8 @@ export function executeSecLang(
     requestBodyText: undefined,
     responseBodyText: undefined,
     regexResults: new WeakMap(),
+    regexResultHistoryEntries: 0,
+    regexResultHistoryCharacters: 0,
   };
   const transformCache = { values: new Map(), entries: 0, characters: 0 };
   try {

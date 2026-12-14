@@ -13,14 +13,14 @@ export function bodyProcessor(headers) {
         return "MULTIPART";
     return "";
 }
-export function parseBody(body, headers, processor, bytes, maxBodyBytes = 2 * 1024 * 1024) {
+export function parseBody(body, headers, processor, bytes, maxBodyBytes = 2 * 1024 * 1024, byteString) {
     const args = [];
     const files = [];
     const partHeaders = [];
     let xml;
     if ((bytes?.length ?? new TextEncoder().encode(body).length) > maxBodyBytes)
         throw new Error("SecLang body limit exceeded");
-    const binary = bytes ? fromOctets(bytes) : utf8Bytes(body);
+    const binary = bytes ? (byteString ?? fromOctets(bytes)) : utf8Bytes(body);
     if (processor === "URLENCODED")
         args.push(...formEntries(binary, true));
     if (bytes && (processor === "JSON" || processor === "XML"))

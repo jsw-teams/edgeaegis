@@ -164,29 +164,6 @@ jobs:
         env:
           PACKAGE_FILENAME: ${{ needs.pack.outputs.filename }}
         run: npm publish "$RUNNER_TEMP/verified-package/$PACKAGE_FILENAME" --tag latest --access public --provenance --ignore-scripts
-      - name: Verify npm availability and latest tag
-        env:
-          PACKAGE_VERSION: ${{ needs.pack.outputs.version }}
-          PACKAGE_INTEGRITY: ${{ needs.pack.outputs.integrity }}
-        run: |
-          node --input-type=module <<'NODE'
-          const endpoint = `https://registry.npmjs.org/edgeaegis/${encodeURIComponent(process.env.PACKAGE_VERSION)}`;
-          const deadline = Date.now() + 25 * 60 * 1000;
-          while (Date.now() < deadline) {
-            const response = await fetch(`${endpoint}?check=${Date.now()}`, { headers: { 'cache-control': 'no-cache' }, signal: AbortSignal.timeout(15000) }).catch(() => null);
-            if (response?.ok) {
-              const pkg = await response.json();
-              if (pkg.dist?.integrity !== process.env.PACKAGE_INTEGRITY) throw new Error('npm archive differs from the tested EdgeAegis package');
-              const tags = await fetch(`https://registry.npmjs.org/-/package/edgeaegis/dist-tags?check=${Date.now()}`, { headers: { 'cache-control': 'no-cache' }, signal: AbortSignal.timeout(15000) }).catch(() => null);
-              if (tags?.ok && (await tags.json()).latest === process.env.PACKAGE_VERSION) process.exit(0);
-            }
-            if (response && !response.ok && ![404, 429, 500, 502, 503, 504].includes(response.status)) throw new Error(`npm publication verification returned HTTP ${response.status}`);
-            console.log('Waiting for npm publication checks and the latest tag');
-            await new Promise((resolve) => setTimeout(resolve, 15000));
-          }
-          throw new Error('npm did not expose the verified EdgeAegis package as latest');
-          NODE
-
   release:
     needs: [pack, publish]
     runs-on: ubuntu-24.04

@@ -18,6 +18,7 @@ export function parseBody(
   processor: BodyProcessor,
   bytes?: Uint8Array,
   maxBodyBytes = 2 * 1024 * 1024,
+  byteString?: string,
 ) {
   const args: [string, string][] = [];
   const files: { name: string; filename: string; size: number }[] = [];
@@ -25,7 +26,7 @@ export function parseBody(
   let xml: XmlDocument | undefined;
   if ((bytes?.length ?? new TextEncoder().encode(body).length) > maxBodyBytes)
     throw new Error("SecLang body limit exceeded");
-  const binary = bytes ? fromOctets(bytes) : utf8Bytes(body);
+  const binary = bytes ? (byteString ?? fromOctets(bytes)) : utf8Bytes(body);
   if (processor === "URLENCODED") args.push(...formEntries(binary, true));
   if (bytes && (processor === "JSON" || processor === "XML"))
     body = new TextDecoder("utf-8", { fatal: true }).decode(bytes);

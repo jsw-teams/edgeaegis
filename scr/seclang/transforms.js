@@ -1,5 +1,5 @@
 import { sha1 } from "./sha1.js";
-import { octets } from "./bytes.js";
+import { asciiLower, octets } from "./bytes.js";
 import { defaultUnicodeMap } from "./unicode.js";
 const whitespace = /[\t\n\v\f\r ]/g;
 const fatalUtf8Decoder = new TextDecoder("utf-8", { fatal: true });
@@ -127,12 +127,16 @@ export const transformations = {
     normalisepath: normalizePath,
     normalizepathwin: (s) => normalizePath(s.includes("\\") ? s.replace(/\\/g, "/") : s),
     normalisepathwin: (s) => normalizePath(s.includes("\\") ? s.replace(/\\/g, "/") : s),
-    cmdline: (s) => s
-        .replace(/[\\"'^]/g, "")
-        .replace(/[,;]/g, " ")
-        .replace(/[\t\n\v\f\r ]+/g, " ")
-        .replace(/ *([/(])/g, "$1")
-        .replace(/[A-Z]+/g, (part) => part.toLowerCase()),
+    cmdline: (s) => {
+        if (!/[\\"'^,;\t\n\v\f\r ]/.test(s))
+            return asciiLower(s);
+        return s
+            .replace(/[\\"'^]/g, "")
+            .replace(/[,;]/g, " ")
+            .replace(/[\t\n\v\f\r ]+/g, " ")
+            .replace(/ *([/(])/g, "$1")
+            .replace(/[A-Z]+/g, (part) => part.toLowerCase());
+    },
     removecommentschar: (s) => s.includes("/*") || s.includes("*/") || s.includes("--") || s.includes("#")
         ? s.replace(/\/\*|\*\/|--|#/g, "")
         : s,
@@ -141,14 +145,7 @@ export const transformations = {
         ? s.replace(/\/\*[\s\S]*?(?:\*\/|$)|<!--[\s\S]*?(?:-->|$)|--[^\r\n]*|#[^\r\n]*/g, "")
         : s,
     utf8tounicode: (s) => {
-        let hasHigh = false;
-        for (let i = 0; i < s.length; i++) {
-            if (s.charCodeAt(i) >= 128) {
-                hasHigh = true;
-                break;
-            }
-        }
-        if (!hasHigh)
+        if (!/[^\x00-\x7f]/.test(s))
             return s;
         const bytes = octets(s);
         let result = "";
