@@ -1,0 +1,108 @@
+import assert from "node:assert/strict";
+import { loadSecLangBackends } from "../scr/seclang/node.js";
+import { compileFastRegex } from "../scr/seclang/regex-fast.js";
+
+const patterns = [
+  {
+    source: "(?i)^.*(?<!foo)error$",
+    values: ["error", "xerror", "fooerror", "xfooerror", "danger", "notice ERROR"],
+  },
+  {
+    source: "(?i)^(?<!blocked)(?:alpha|beta)[a-z]*token$",
+    values: ["alphatoken", "betatoken", "alphaxxtoken", "blockedalphatoken", "gammatoken", "token"],
+  },
+  {
+    source: "(?i)^(?:select|union)[\\s_-]+(?:delete|drop)$",
+    values: ["select delete", "union_drop", "select-drop", "delete select", "select", "union"],
+  },
+];
+
+const { regexBackend } = await loadSecLangBackends();
+const corpus = new Set(patterns.flatMap(({ values }) => values));
+for (let n = 0; n < 2_000; n++) {
+  let value = "";
+  const length = (n * 37) % 96;
+  for (let i = 0; i < length; i++) {
+    let code = 32 + ((n * 31 + i * 17) % 95);
+    if (code === 92 || code === 93) code = 65 + (code % 26);
+    value += String.fromCharCode(code);
+  }
+  corpus.add(value);
+}
+
+let genericWitnessVerified = false;
+for (const { source, values } of patterns) {
+  // A no-op group changes the pattern text as CRS revisions commonly do while
+  // preserving the expression's matches and preventing exact-fingerprint use.
+  const updated = `${source}(?:)`;
+  const regex = regexBackend.compile(updated);
+  const fast = compileFastRegex(updated);
+  assert.ok(fast, `expected a safe fast path for updated pattern: ${updated}`);
+  if (source.includes("(?<!")) {
+    assert.equal(fast.test("plain text without a witness"), false);
+    genericWitnessVerified = true;
+  }
+  for (const value of corpus) {
+    const actual = regex.test(value);
+    if (fast.test(value) === false)
+      assert.equal(actual, false, `fast prefilter hid a PCRE2 match for ${JSON.stringify(value)} in ${updated}`);
+  }
+  // Unsupported byte encodings fail open so PCRE2 remains authoritative.
+  if (source.includes("(?<!")) assert.equal(fast.test("Āerror"), undefined);
+  regex.destroy?.();
+}
+const recentPcreQuantifier = "(?i)^select{,4}$";
+const quantifierRegex = regexBackend.compile(recentPcreQuantifier);
+assert.equal(quantifierRegex.test("selec"), true, "PCRE2 {,n} syntax must stay authoritative");
+const quantifierFast = compileFastRegex(recentPcreQuantifier);
+assert.ok(quantifierFast, "a safe required prefix may filter unsupported quantifier syntax");
+for (const value of ["selec", "select", "selectttt", "shelf"])
+  if (quantifierFast.test(value) === false)
+    assert.equal(quantifierRegex.test(value), false, `prefix witness hid PCRE2 {,n} behavior for ${value}`);
+assert.notEqual(quantifierFast.test("selec"), false, "unsupported quantifier match must stay on PCRE2");
+quantifierRegex.destroy?.();
+assert.ok(genericWitnessVerified, "expected the update-safe literal witness path to run");
+
+for (const { source, matches, nonMatches } of [
+  {
+    source: String.raw`(?i)^\|(?<capture>abc)`,
+    matches: ["|abc", "|ABC"],
+    nonMatches: ["plain text", "abc", "x|abc"],
+  },
+  {
+    source: String.raw`(?i)^foo?bar(?<capture>baz)`,
+    matches: ["fobarbaz", "foobarbaz"],
+    nonMatches: ["fbarbaz", "fbaz", "other"],
+  },
+]) {
+  const regex = regexBackend.compile(source);
+  const fast = compileFastRegex(source);
+  assert.ok(fast, `expected a safe prefix witness for ${source}`);
+  for (const value of [...matches, ...nonMatches]) {
+    if (fast.test(value) === false)
+      assert.equal(regex.test(value), false, `prefix witness hid a match for ${JSON.stringify(value)} in ${source}`);
+  }
+  for (const value of matches) {
+    assert.equal(regex.test(value), true, `prefix witness case must match PCRE2: ${source}`);
+    assert.notEqual(fast.test(value), false, `prefix witness hid a known match: ${source}`);
+  }
+  regex.destroy?.();
+}
+
+const topLevelAlternate = String.raw`(?i)^foo|bar(?<capture>baz)`;
+assert.equal(
+  compileFastRegex(topLevelAlternate),
+  undefined,
+  "a prefix from one top-level alternative must not filter the other alternative",
+);
+const alternateAfterAssertion = String.raw`(?i)^foo(?=bar)|bar(?<capture>baz)`;
+assert.equal(
+  compileFastRegex(alternateAfterAssertion),
+  undefined,
+  "a prefix before an assertion must not filter a later top-level alternative",
+);
+
+const unsupportedClass = compileFastRegex("(?i)^[[:alpha:]foo]bar$");
+assert.equal(unsupportedClass, undefined, "ambiguous POSIX classes must fail open to PCRE2");
+regexBackend.reset?.();
+console.log(JSON.stringify({ patterns: patterns.length, candidatesPerPattern: corpus.size, updatedTextVariants: true, genericWitnessVerified }));

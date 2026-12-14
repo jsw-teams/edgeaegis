@@ -8,7 +8,7 @@
 import { isIpInCidr, parseCidr, parseIp } from "../../src/ip-address.js";
 import { bodyProcessor, parseBody, xmlValues } from "./body.js";
 import { asciiLower, formEntries, fromOctets, octets, utf8Bytes } from "./bytes.js";
-import { compileFastRegex, type FastRegex } from "./regex-fast.js";
+import { compileFastRegex, type FastRegex, type FastRegexHelpers } from "./regex-fast.js";
 import type { InjectionDetectors } from "./libinjection.js";
 import type { SecLangRegex, SecLangRegexBackend } from "./pcre2.js";
 import { createPhraseMatcher } from "./pm.js";
@@ -129,6 +129,35 @@ const OPERATOR_NAMES = new Set([
 ]);
 const TRANSFORM_NAMES = new Set(Object.keys(transformations));
 const REGEX_META = new Set(["\\", "^", "$", ".", "*", "+", "?", "(", ")", "[", "]", "{", "}", "|"]);
+const MUTABLE_SELECTOR_COLLECTIONS = new Set([
+  "TX",
+  "IP",
+  "GLOBAL",
+  "MATCHED_VAR",
+  "MATCHED_VAR_NAME",
+  "MATCHED_VARS",
+]);
+const selectorSignatureCache = new WeakMap();
+const cacheableSelectorLists = new WeakSet();
+const selectorListsWithExclusions = new WeakSet();
+function selectorSignature(selectors) {
+  let signature = selectorSignatureCache.get(selectors);
+  if (signature === undefined) {
+    signature = JSON.stringify(selectors.map(({ name, key, keyRegex, count, negative }) => [
+      name,
+      key,
+      keyRegex?.source,
+      keyRegex?.flags,
+      count,
+      negative,
+    ]));
+    selectorSignatureCache.set(selectors, signature);
+  }
+  return signature;
+}
+function selectorCacheStateKey(phase, context) {
+  return `${phase}\0${context.requestBodyAccess}\0${context.responseBodyAccess}\0${context.processor}\0${context.forceBody}`;
+}
 const BYTE_COLLECTIONS = new Set([
   "ARGS",
   "ARGS_NAMES",
@@ -276,6 +305,7 @@ function compileOperator(text, phraseFiles, regexBackend, detectors, fileName) {
   const operand = m ? (m[2] ?? "") : raw;
   if (!OPERATOR_NAMES.has(op)) throw new Error(`Unsupported operator ${op}`);
   const dynamic = operand.includes("%{");
+  const operandMacro = dynamic ? compileMacroTemplate(operand) : undefined;
   if (dynamic) {
     if (["pm", "pmfromfile", "ipmatch", "ipmatchfromfile", "validatebyterange"].includes(op))
       throw new Error("Unsupported operator macro");
@@ -337,6 +367,7 @@ function compileOperator(text, phraseFiles, regexBackend, detectors, fileName) {
     phrases: loweredPhrases,
     phraseMatcher,
     dynamic,
+    operandMacro,
     detectors,
     ranges,
     networks,
@@ -376,10 +407,19 @@ function compileActionSet(actions) {
       if (!m) throw new Error("Unsupported setvar expression");
       validateMacros(m[3]);
       validateMacros(m[4] ?? "");
+      const variableName = utf8Bytes(m[3]);
+      const variableValue = utf8Bytes(m[4] ?? "1");
+      const nameMacro = compileMacroTemplate(variableName);
+      const valueMacro = compileMacroTemplate(variableValue);
       const change = {
         collection: m[2].toUpperCase(),
-        name: utf8Bytes(m[3]),
-        value: utf8Bytes(m[4] ?? "1"),
+        name: variableName,
+        value: variableValue,
+        nameMacro,
+        valueMacro,
+        arithmeticPossible:
+          Boolean(valueMacro) || variableValue.startsWith("+") || variableValue.startsWith("-"),
+        ...(!nameMacro ? { foldedName: asciiLower(variableName) } : {}),
         remove: Boolean(m[1]),
       };
       data.changes.push(change);
@@ -458,6 +498,7 @@ function compileActionSet(actions) {
   }
   if (data.transformations.length > 24) throw new Error("Too many transforms");
   data.transformationKey = data.transformations.join("\0");
+  data.runEffects = compileActionEffectRunner(data);
   return data;
 }
 
@@ -563,6 +604,7 @@ export function compileSecLang(
   const dispose = () => {
     for (const regex of resources) regex.destroy?.();
     regexBackend?.reset?.();
+    detectors?.reset?.();
     resources.clear();
     regexCache.clear();
     collections.clear();
@@ -793,6 +835,35 @@ export function compileSecLang(
     );
   }
   const executable = instructions.filter((item) => !item.invalid);
+  const selectorShapeCounts = new Map();
+  for (const root of executable) {
+    let current = root;
+    while (current?.type === "rule") {
+      if (!current.unconditional) current.evaluateValue = createMatchValueEvaluator(current);
+      if (current.selectors?.length) {
+        const signature = selectorSignature(current.selectors);
+        selectorShapeCounts.set(signature, (selectorShapeCounts.get(signature) ?? 0) + 1);
+        if (current.selectors.some((selector) => selector.negative))
+          selectorListsWithExclusions.add(current.selectors);
+      }
+      current = current.next;
+    }
+  }
+  for (const root of executable) {
+    let current = root;
+    while (current?.type === "rule") {
+      const hasMutableSelector = current.selectors?.some((selector) =>
+        MUTABLE_SELECTOR_COLLECTIONS.has(selector.name),
+      );
+      if (
+        current.selectors?.length &&
+        !hasMutableSelector &&
+        selectorShapeCounts.get(selectorSignatureCache.get(current.selectors)) > 1
+      )
+        cacheableSelectorLists.add(current.selectors);
+      current = current.next;
+    }
+  }
   settings.removedRanges = settings.removedIds.map(parseIdRange);
   // Markers participate in every phase; keep their original positions for skipAfter.
   const phaseInstructions = new Map(
@@ -813,7 +884,10 @@ export function compileSecLang(
     settings,
     now,
     collections,
-    clearExecutionCaches: () => regexBackend?.reset?.(),
+    clearExecutionCaches: () => {
+      regexBackend?.reset?.();
+      detectors?.reset?.();
+    },
     dispose,
     get disposed() {
       return disposed;
@@ -827,9 +901,45 @@ function transformed(value, transforms, context, cache, cacheKey) {
   const key = cacheKey ?? transforms.join("\0");
   const cached = cache.values.get(input)?.get(key);
   if (cached !== undefined) return cached;
-  const result = transform(input, transforms, context.program.unicodeMap);
+  if (transforms.length === 1) {
+    const result = transform(input, transforms, context.program.unicodeMap);
+    const size = input.length + result.length;
+    if (cache.entries < 512 && cache.characters + size <= 1024 * 1024) {
+      let pipelines = cache.values.get(input);
+      if (!pipelines) {
+        pipelines = new Map();
+        cache.values.set(input, pipelines);
+      }
+      pipelines.set(key, result);
+      cache.entries++;
+      cache.characters += size;
+    }
+    return result;
+  }
+  let result = input;
+  for (const name of transforms) {
+    const stepKey = `\u0001${name}`;
+    const stepCached = cache.values.get(result)?.get(stepKey);
+    if (stepCached !== undefined) {
+      result = stepCached;
+      continue;
+    }
+    const stepInput = result;
+    result = transform(stepInput, [name], context.program.unicodeMap);
+    const stepSize = stepInput.length + result.length;
+    if (cache.entries < 512 && cache.characters + stepSize <= 1024 * 1024) {
+      let pipelines = cache.values.get(stepInput);
+      if (!pipelines) {
+        pipelines = new Map();
+        cache.values.set(stepInput, pipelines);
+      }
+      pipelines.set(stepKey, result);
+      cache.entries++;
+      cache.characters += stepSize;
+    }
+  }
   const size = input.length + result.length;
-  if (cache.entries < 256 && cache.characters + size <= 256 * 1024) {
+  if (cache.entries < 512 && cache.characters + size <= 1024 * 1024) {
     let pipelines = cache.values.get(input);
     if (!pipelines) {
       pipelines = new Map();
@@ -841,15 +951,76 @@ function transformed(value, transforms, context, cache, cacheKey) {
   }
   return result;
 }
+function cachedAsciiLower(value, context) {
+  const executionCache = context?.executionCache;
+  const cache = executionCache?.lowerValues;
+  if (!cache || value.length < 256 || value.length > 16 * 1024) return asciiLower(value);
+  const cached = cache.get(value);
+  if (cached !== undefined) return cached;
+  const result = asciiLower(value);
+  const size = value.length + result.length;
+  if (cache.size < 16 && executionCache.lowerValueCharacters + size <= 128 * 1024) {
+    cache.set(value, result);
+    executionCache.lowerValueCharacters += size;
+  }
+  return result;
+}
+function cachedByteString(value, context) {
+  const cache = context?.executionCache?.byteValues;
+  if (!cache || value.length < 256 || value.length > 16 * 1024)
+    return !/[^\x00-\xff]/.test(value);
+  if (cache.has(value)) return cache.get(value);
+  const result = !/[^\x00-\xff]/.test(value);
+  if (cache.size < 16) cache.set(value, result);
+  return result;
+}
+function cachedAscii(value, context) {
+  const cache = context?.executionCache?.asciiValues;
+  if (!cache || value.length < 256 || value.length > 16 * 1024)
+    return !/[^\x00-\x7f]/.test(value);
+  if (cache.has(value)) return cache.get(value);
+  const result = !/[^\x00-\x7f]/.test(value);
+  if (cache.size < 16) cache.set(value, result);
+  return result;
+}
+function getFastRegexHelpers(context): FastRegexHelpers | undefined {
+  const executionCache = context?.executionCache;
+  if (!executionCache) return undefined;
+  return executionCache.fastRegexHelpers ??= {
+    lowercase: (value) => cachedAsciiLower(value, context),
+    isByteString: (value) => cachedByteString(value, context),
+    isAscii: (value) => cachedAscii(value, context),
+  };
+}
+function cachedDetector(value, kind, context, detect) {
+  const executionCache = context?.executionCache;
+  const cache = executionCache?.detectorResults?.[kind];
+  if (!cache || value.length > 16 * 1024) return detect(value);
+  if (cache.has(value)) return cache.get(value);
+  const result = detect(value);
+  if (
+    cache.size < 16 &&
+    executionCache.detectorValueCharacters + value.length <= 128 * 1024
+  ) {
+    cache.set(value, result);
+    executionCache.detectorValueCharacters += value.length;
+  }
+  return result;
+}
 function values(selector, request, tx, phase, context = {}) {
   if (selector.name === "TX") {
     if (phase >= 2 && context.requestBodyAccess !== false && !context.body)
       values({ name: "REQBODY_ERROR" }, request, tx, phase, context);
     if (selector.key !== undefined && !selector.keyRegex) {
       selector.foldedKey ??= asciiLower(utf8Bytes(selector.key));
-      return tx.has(selector.foldedKey)
+      const txValues = context.executionCache?.txValues;
+      const cached = txValues?.get(selector.foldedKey);
+      if (cached !== undefined) return cached;
+      const result = tx.has(selector.foldedKey)
         ? [[selector.foldedKey, String(tx.get(selector.foldedKey))]]
         : [];
+      if (txValues && txValues.size < 256) txValues.set(selector.foldedKey, result);
+      return result;
     }
     const entries = [...tx].map(([key, value]) => [key, String(value)]);
     return selector.key === undefined
@@ -1214,7 +1385,9 @@ function regexTest(regex, value, context, pattern, fastRegex) {
         value.includes("JSON");
       break;
     default:
-      const fastResult = fastRegex?.test(value);
+      const fastResult = fastRegex
+        ? fastRegex.test(value, fastRegex.usesHelpers ? getFastRegexHelpers(context) : undefined)
+        : undefined;
       if (fastResult !== undefined) {
         result = fastResult;
       } else if (pattern?.startsWith("^") && pattern.endsWith("$")) {
@@ -1258,8 +1431,26 @@ function isLiteralRegex(pattern) {
   return true;
 }
 function getValues(selectors, request, tx, phase, context) {
-  if (context.excludedTargets?.length) selectors = [...selectors, ...context.excludedTargets];
-  const hasExclusions = selectors.some((item) => item.negative);
+  const sourceSelectors = selectors;
+  const excludedTargets = context.excludedTargets;
+  let selectedCache;
+  let selectedCacheKey;
+  if (
+    cacheableSelectorLists.has(selectors) &&
+    !excludedTargets?.length
+  ) {
+    selectedCache = context.executionCache?.selectedValues;
+    if (selectedCache) {
+      const signature = selectorSignatureCache.get(selectors);
+      selectedCacheKey = `${selectorCacheStateKey(phase, context)}\0${signature}`;
+      const cached = selectedCache.get(selectedCacheKey);
+      if (cached !== undefined) return cached;
+    }
+  }
+  if (excludedTargets?.length) selectors = [...selectors, ...excludedTargets];
+  const hasExclusions =
+    selectorListsWithExclusions.has(sourceSelectors) ||
+    Boolean(excludedTargets?.some((item) => item.negative));
   const selected = [];
   for (const item of selectors) {
     if (item.negative) continue;
@@ -1277,13 +1468,38 @@ function getValues(selectors, request, tx, phase, context) {
       for (const [key, value] of entries)
         selected.push([key === item.name ? key : `${item.name}:${key}`, String(value)]);
   }
+  if (selectedCacheKey !== undefined && selectedCache && selectedCache.size < 512)
+    selectedCache.set(selectedCacheKey, selected);
   return selected;
 }
 
 function integer(value) {
-  const match = /^[\t\n\v\f\r ]*([+-]?\d+)/.exec(String(value));
-  const number = match ? Number(match[1]) : 0;
-  return Number.isInteger(number) && number >= -2147483648 && number <= 2147483647 ? number : 0;
+  const input = String(value);
+  let index = 0;
+  while (index < input.length) {
+    const code = input.charCodeAt(index);
+    if (code !== 32 && (code < 9 || code > 13)) break;
+    index++;
+  }
+  let negative = false;
+  const sign = input.charCodeAt(index);
+  if (sign === 43 || sign === 45) {
+    negative = sign === 45;
+    index++;
+  }
+  const limit = negative ? 2147483648 : 2147483647;
+  let number = 0;
+  let digits = 0;
+  while (index < input.length) {
+    const digit = input.charCodeAt(index) - 48;
+    if (digit < 0 || digit > 9) break;
+    number = number * 10 + digit;
+    if (number > limit) return 0;
+    digits++;
+    index++;
+  }
+  if (!digits) return 0;
+  return negative ? -number : number;
 }
 function compares(value, condition, tx, context) {
   const { op, regex } = condition;
@@ -1302,9 +1518,9 @@ function compares(value, condition, tx, context) {
     case "unconditionalmatch":
       return true;
     case "detectsqli":
-      return condition.detectors.sqli(value).matched;
+      return cachedDetector(value, "sqli", context, condition.detectors.sqli).matched;
     case "detectxss":
-      return condition.detectors.xss(value);
+      return cachedDetector(value, "xss", context, condition.detectors.xss);
     case "validateurlencoding":
       return /%(?![\da-f]{2})/i.test(value);
     case "validatebyterange":
@@ -1338,7 +1554,7 @@ function compares(value, condition, tx, context) {
       );
     case "pm":
     case "pmfromfile":
-      return condition.phraseMatcher.test(asciiLower(value));
+      return condition.phraseMatcher.test(cachedAsciiLower(value, context));
     case "eq":
       return integer(value) === integer(operand);
     case "lt":
@@ -1352,31 +1568,88 @@ function compares(value, condition, tx, context) {
   }
   return false;
 }
-function match(step, request, tx, phase, context, transformCache) {
-  if (step.unconditional) {
-    applyEffects(step.actions, tx, context);
-    return true;
+function compileStaticComparator(condition) {
+  if (condition.dynamic) {
+    const operand = condition.operandMacro;
+    switch (condition.op) {
+      case "streq":
+        return (value, tx, context) => value === operand(tx, context);
+      case "contains":
+        return (value, tx, context) => value.includes(operand(tx, context));
+      case "beginswith":
+        return (value, tx, context) => value.startsWith(operand(tx, context));
+      case "endswith":
+        return (value, tx, context) => value.endsWith(operand(tx, context));
+      case "within":
+        return (value, tx, context) => operand(tx, context).includes(value);
+      case "eq":
+        return (value, tx, context) => integer(value) === integer(operand(tx, context));
+      case "lt":
+        return (value, tx, context) => integer(value) < integer(operand(tx, context));
+      case "le":
+        return (value, tx, context) => integer(value) <= integer(operand(tx, context));
+      case "gt":
+        return (value, tx, context) => integer(value) > integer(operand(tx, context));
+      case "ge":
+        return (value, tx, context) => integer(value) >= integer(operand(tx, context));
+      default:
+        return undefined;
+    }
   }
-  const source = getValues(step.selectors, request, tx, phase, context);
-  context.matchedVars.length = 0;
-  if (!source.length) return false;
-  let matched = false;
-  const transforms = step.actions.transformations;
-  const hasTransforms = transforms.length > 0;
-  const isMulti = Boolean(step.actions.multiMatch);
+  const operand = condition.operand;
+  switch (condition.op) {
+    case "streq":
+      return (value) => value === operand;
+    case "contains":
+      return (value) => value.includes(operand);
+    case "beginswith":
+      return (value) => value.startsWith(operand);
+    case "endswith":
+      return (value) => value.endsWith(operand);
+    case "within":
+      return (value) => operand.includes(value);
+    case "unconditionalmatch":
+      return () => true;
+    case "eq": {
+      const expected = integer(operand);
+      return (value) => integer(value) === expected;
+    }
+    case "lt": {
+      const expected = integer(operand);
+      return (value) => integer(value) < expected;
+    }
+    case "le": {
+      const expected = integer(operand);
+      return (value) => integer(value) <= expected;
+    }
+    case "gt": {
+      const expected = integer(operand);
+      return (value) => integer(value) > expected;
+    }
+    case "ge": {
+      const expected = integer(operand);
+      return (value) => integer(value) >= expected;
+    }
+  }
+  return undefined;
+}
+function createMatchValueEvaluator(step) {
   const op = step.operator;
-  const evaluate = (name, value) => {
+  const actions = step.actions;
+  const staticComparator = compileStaticComparator(op);
+  return function evaluateMatchValue(name, value, tx, context) {
     let dynamicRegex = null;
     if (op.op === "rx" && op.dynamic)
       dynamicRegex = op.dynamicRegexBackend.compile(macro(op.operand, tx, context), {
         binary: true,
       });
     const condition = dynamicRegex ? { ...op, regex: dynamicRegex } : op;
+    let matched = false;
     try {
       let result = false;
       let matcher = null;
       let capture: string | undefined;
-      if (step.actions.capture && op.op === "rx") {
+      if (actions.capture && op.op === "rx") {
         result = regexTest(
           condition.regex,
           value,
@@ -1388,53 +1661,86 @@ function match(step, request, tx, phase, context, transformCache) {
           matcher = condition.regex.matcher(value);
           result = matcher.find();
         }
+      } else if (op.op === "rx") {
+        result = regexTest(
+          condition.regex,
+          value,
+          context,
+          condition.dynamic ? undefined : condition.operand,
+          condition.fastRegex,
+        );
       } else if (op.op === "detectsqli") {
-        const detected = op.detectors.sqli(value);
+        const detected = cachedDetector(value, "sqli", context, op.detectors.sqli);
         result = detected.matched;
         capture = detected.fingerprint;
       } else if (op.op === "pm" || op.op === "pmfromfile") {
-        const lower = asciiLower(value);
-        if (step.actions.capture) {
+        const lower = cachedAsciiLower(value, context);
+        if (actions.capture) {
           capture = op.phraseMatcher.match(lower, value);
           result = capture !== undefined;
         } else {
           result = op.phraseMatcher.test(lower);
         }
-      } else result = compares(value, condition, tx, context);
+      } else if (staticComparator) result = staticComparator(value, tx, context);
+      else result = compares(value, condition, tx, context);
       if (result && matcher) {
         for (let i = 0; i <= condition.regex.groupCount(); i++) {
           const group = matcher.group(i);
-          if (group !== null) tx.set(String(i), group);
+          if (group !== null) {
+            const key = String(i);
+            tx.set(key, group);
+            context.executionCache?.txValues?.delete(key);
+          }
         }
       }
-      if (result && step.actions.capture && capture !== undefined) tx.set("0", capture);
+      if (result && actions.capture && capture !== undefined) {
+        tx.set("0", capture);
+        context.executionCache?.txValues?.delete("0");
+      }
       if (op.negated ? !result : result) {
         matched = true;
         context.matchedValue = value;
         context.matchedName = name;
         context.matchedVars.push([name, value]);
-        applyEffects(step.actions, tx, context);
+        actions.runEffects?.(tx, context);
       }
     } finally {
       dynamicRegex?.destroy?.();
     }
+    return matched;
   };
+}
+function match(step, request, tx, phase, context, transformCache) {
+  if (step.unconditional) {
+    step.actions.runEffects?.(tx, context);
+    return true;
+  }
+  const source = getValues(step.selectors, request, tx, phase, context);
+  context.matchedVars.length = 0;
+  if (!source.length) return false;
+  let matched = false;
+  const transforms = step.actions.transformations;
+  const hasTransforms = transforms.length > 0;
+  const isMulti = Boolean(step.actions.multiMatch);
+  const evaluate = step.evaluateValue;
   for (let s = 0; s < source.length; s++) {
     const [name, raw] = source[s];
     if (!isMulti) {
-      evaluate(
+      if (evaluate(
         name,
         hasTransforms
           ? transformed(raw, transforms, context, transformCache, step.actions.transformationKey)
           : raw,
-      );
+        tx,
+        context,
+      )) matched = true;
       continue;
     }
     let value = raw;
-    evaluate(name, value);
+    if (evaluate(name, value, tx, context)) matched = true;
     for (let t = 0; t < transforms.length; t++) {
       const next = transformed(value, [transforms[t]], context, transformCache, transforms[t]);
-      if (next !== value) evaluate(name, next);
+      if (next !== value && evaluate(name, next, tx, context)) matched = true;
       value = next;
     }
   }
@@ -1459,84 +1765,151 @@ function validateMacros(value) {
   }
   if (value.replace(/%\{[^}]+\}/g, "").includes("%{")) throw new Error("Malformed macro");
 }
-function macro(value, tx, context = {}) {
-  if (!value.includes("%{")) return value;
-  return value.replace(/%\{([^}]+)\}/gi, (_, name) => {
-    const key = asciiLower(name);
-    if (key.startsWith("tx.")) return String(tx.get(key.slice(3)) ?? "");
-    if (/^(ip|global)\./.test(key)) {
-      const at = key.indexOf(".");
-      return String(
-        context.collections?.get(key.slice(0, at).toUpperCase())?.get(key.slice(at + 1)) ?? "",
-      );
-    }
-    if (key.startsWith("rule.")) return String(context.rule?.[key.slice(5)] ?? "");
-    if (key === "matched_var") return context.matchedValue ?? "";
-    if (key === "matched_var_name") return context.matchedName ?? "";
-    if (key === "remote_addr") {
+function resolveMacro(name, tx, context = {}, preparedKey) {
+  const key = preparedKey ?? asciiLower(name);
+  if (key.startsWith("tx.")) return String(tx.get(key.slice(3)) ?? "");
+  if (/^(ip|global)\./.test(key)) {
+    const at = key.indexOf(".");
+    return String(
+      context.collections?.get(key.slice(0, at).toUpperCase())?.get(key.slice(at + 1)) ?? "",
+    );
+  }
+  if (key.startsWith("rule.")) return String(context.rule?.[key.slice(5)] ?? "");
+  if (key === "matched_var") return context.matchedValue ?? "";
+  if (key === "matched_var_name") return context.matchedName ?? "";
+  if (key === "remote_addr") {
+    if (!context.request.remoteAddr)
+      throw new Error("REMOTE_ADDR macro requires a trusted client address");
+    return context.request.remoteAddr;
+  }
+  if (key === "request_line")
+    return values({ name: "REQUEST_LINE" }, context.request, tx, context.phase, context)[0]?.[1] ?? "";
+  if (key.startsWith("request_headers."))
+    return new Headers(context.request.headers).get(name.slice(16)) ?? "";
+  if (key.startsWith("args."))
+    return (
+      values(
+        { name: "ARGS", key: name.slice(5) },
+        context.request,
+        tx,
+        context.phase,
+        context,
+      )[0]?.[1] ?? ""
+    );
+  const selector = macroVariable(name);
+  if (selector)
+    return values(selector, context.request, tx, context.phase, context)[0]?.[1] ?? "";
+  throw new Error(`Unsupported macro ${name}`);
+}
+function compileMacroResolver(name) {
+  const key = asciiLower(name);
+  if (key.startsWith("tx.")) {
+    const variable = key.slice(3);
+    return (tx) => String(tx.get(variable) ?? "");
+  }
+  if (key.startsWith("ip.") || key.startsWith("global.")) {
+    const dot = key.indexOf(".");
+    const collection = key.slice(0, dot).toUpperCase();
+    const variable = key.slice(dot + 1);
+    return (_tx, context) => String(context.collections?.get(collection)?.get(variable) ?? "");
+  }
+  if (key.startsWith("rule.")) {
+    const property = key.slice(5);
+    return (_tx, context) => String(context.rule?.[property] ?? "");
+  }
+  if (key === "matched_var") return (_tx, context) => context.matchedValue ?? "";
+  if (key === "matched_var_name") return (_tx, context) => context.matchedName ?? "";
+  if (key === "remote_addr")
+    return (_tx, context) => {
       if (!context.request.remoteAddr)
         throw new Error("REMOTE_ADDR macro requires a trusted client address");
       return context.request.remoteAddr;
-    }
-    if (key === "request_line")
-      return (
-        values({ name: "REQUEST_LINE" }, context.request, tx, context.phase, context)[0]?.[1] ?? ""
-      );
-    if (key.startsWith("request_headers."))
-      return new Headers(context.request.headers).get(name.slice(16)) ?? "";
-    if (key.startsWith("args."))
-      return (
-        values(
-          { name: "ARGS", key: name.slice(5) },
-          context.request,
-          tx,
-          context.phase,
-          context,
-        )[0]?.[1] ?? ""
-      );
-    const selector = macroVariable(name);
-    if (selector)
-      return values(selector, context.request, tx, context.phase, context)[0]?.[1] ?? "";
-    throw new Error(`Unsupported macro ${name}`);
-  });
+    };
+  if (key === "request_line") {
+    const selector = { name: "REQUEST_LINE" };
+    return (tx, context) =>
+      values(selector, context.request, tx, context.phase, context)[0]?.[1] ?? "";
+  }
+  if (key.startsWith("request_headers.")) {
+    const header = name.slice(16);
+    return (_tx, context) => new Headers(context.request.headers).get(header) ?? "";
+  }
+  if (key.startsWith("args.")) {
+    const selector = { name: "ARGS", key: name.slice(5) };
+    return (tx, context) =>
+      values(selector, context.request, tx, context.phase, context)[0]?.[1] ?? "";
+  }
+  const selector = macroVariable(name);
+  if (selector)
+    return (tx, context) =>
+      values(selector, context.request, tx, context.phase, context)[0]?.[1] ?? "";
+  throw new Error(`Unsupported macro ${name}`);
+}
+function compileMacroTemplate(value) {
+  if (!value.includes("%{")) return undefined;
+  const parts = [];
+  let offset = 0;
+  for (const match of value.matchAll(/%\{([^}]+)\}/g)) {
+    const index = match.index!;
+    if (index > offset) parts.push(value.slice(offset, index));
+    parts.push(compileMacroResolver(match[1]!));
+    offset = index + match[0].length;
+  }
+  if (value.slice(offset).includes("%{")) throw new Error("Malformed macro");
+  if (offset < value.length) parts.push(value.slice(offset));
+  return (tx, context) => {
+    let result = "";
+    for (const part of parts) result += typeof part === "string" ? part : part(tx, context);
+    return result;
+  };
+}
+function macro(value, tx, context = {}) {
+  if (!value.includes("%{")) return value;
+  return value.replace(/%\{([^}]+)\}/gi, (_match, name) => resolveMacro(name, tx, context));
 }
 function updateState(changes, tx, context) {
-  for (const change of changes) {
-    const store = change.collection === "TX" ? tx : context.collections?.get(change.collection);
-    if (!store) throw new Error(`Collection ${change.collection} has not been initialized`);
-    const name = asciiLower(macro(change.name, tx, context));
-    if (name.length > 4096) throw new Error("TX variable name exceeds limit");
-    if (!store.has(name) && store.size >= (change.collection === "TX" ? 4096 : 1024))
-      throw new Error("SecLang collection variable limit exceeded");
-    if (change.remove) {
-      store.delete(name);
-      const record =
-        change.collection === "TX"
-          ? context.txRecord
-          : context.collectionRecords?.get(change.collection);
-      record?.expires.delete(name);
-      record?.decay.delete(name);
-      continue;
-    }
-    const evaluated = macro(change.value, tx, context);
+  for (const change of changes) updateStateChange(change, tx, context);
+}
+function updateStateChange(change, tx, context) {
+  const store = change.collection === "TX" ? tx : context.collections?.get(change.collection);
+  if (!store) throw new Error(`Collection ${change.collection} has not been initialized`);
+  const name = change.nameMacro
+    ? asciiLower(change.nameMacro(tx, context))
+    : change.foldedName;
+  if (name.length > 4096) throw new Error("TX variable name exceeds limit");
+  const exists = store.has(name);
+  if (!exists && store.size >= (change.collection === "TX" ? 4096 : 1024))
+    throw new Error("SecLang collection variable limit exceeded");
+  if (change.remove) {
+    store.delete(name);
+    if (change.collection === "TX") context.executionCache?.txValues?.delete(name);
     const record =
       change.collection === "TX"
         ? context.txRecord
         : context.collectionRecords?.get(change.collection);
-    if (record && !store.has(name)) record.decay.set(name, context.program.now());
-    const arithmetic = /^([+-])([\s\S]*)$/.exec(evaluated);
-    if (arithmetic) {
-      const current = integer(store.get(name) ?? 0);
-      const delta = integer(arithmetic[2]) * (arithmetic[1] === "+" ? 1 : -1);
-      if (
-        !Number.isSafeInteger(current + delta) ||
-        current + delta < -2147483648 ||
-        current + delta > 2147483647
-      )
-        throw new Error("TX arithmetic overflow");
-      store.set(name, current + delta);
-    } else store.set(name, evaluated);
+    record?.expires.delete(name);
+    record?.decay.delete(name);
+    return;
   }
+  const evaluated = change.valueMacro ? change.valueMacro(tx, context) : change.value;
+  const record =
+    change.collection === "TX"
+      ? context.txRecord
+      : context.collectionRecords?.get(change.collection);
+  if (record && !exists) record.decay.set(name, context.program.now());
+  const arithmetic = change.arithmeticPossible ? /^([+-])([\s\S]*)$/.exec(evaluated) : null;
+  if (arithmetic) {
+    const current = integer(store.get(name) ?? 0);
+    const delta = integer(arithmetic[2]) * (arithmetic[1] === "+" ? 1 : -1);
+    if (
+      !Number.isSafeInteger(current + delta) ||
+      current + delta < -2147483648 ||
+      current + delta > 2147483647
+    )
+      throw new Error("TX arithmetic overflow");
+    store.set(name, current + delta);
+  } else store.set(name, evaluated);
+  if (change.collection === "TX") context.executionCache?.txValues?.delete(name);
 }
 function idMatches(id, range) {
   const [start, end = start] = range.split("-").map(Number);
@@ -1557,7 +1930,7 @@ function applyEffects(actions, tx, context) {
       continue;
     }
     if (effect.type === "setvar") {
-      updateState([effect], tx, context);
+      updateStateChange(effect, tx, context);
       continue;
     }
     const record =
@@ -1587,6 +1960,14 @@ function applyEffects(actions, tx, context) {
       record.decay.set(name, prior + steps * interval);
     }
   }
+}
+function compileActionEffectRunner(actions) {
+  if (!actions.effects.length) return undefined;
+  if (actions.effects.length === 1 && actions.effects[0].type === "setvar") {
+    const effect = actions.effects[0];
+    return (tx, context) => updateStateChange(effect, tx, context);
+  }
+  return (tx, context) => applyEffects(actions, tx, context);
 }
 function controls(actions, _program, _tx, context) {
   for (const control of actions.controls) {
@@ -1689,6 +2070,14 @@ export function executeSecLang(
     regexResults: new WeakMap(),
     regexResultHistoryEntries: 0,
     regexResultHistoryCharacters: 0,
+    lowerValues: new Map(),
+    lowerValueCharacters: 0,
+    byteValues: new Map(),
+    asciiValues: new Map(),
+    detectorResults: { sqli: new Map(), xss: new Map() },
+    detectorValueCharacters: 0,
+    selectedValues: new Map(),
+    txValues: new Map(),
   };
   const transformCache = { values: new Map(), entries: 0, characters: 0 };
   try {

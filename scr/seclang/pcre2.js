@@ -11,6 +11,7 @@ const SCRATCH_OUTPUT_SIZE = 16384;
 const MATCH_INPUT_CACHE_LIMIT = 2 * 1024 * 1024;
 const MATCH_INPUT_CACHE_MAX_ENTRIES = 16;
 const MATCH_INPUT_CACHE_MAX_BYTES = 4 * 1024 * 1024;
+const MATCH_INPUT_REUSE_LIMIT = 256 * 1024;
 /** Pass a statically imported WebAssembly.Module in Workers; bytes also work in Node.js. */
 export async function createPCRE2Backend(module, { matchLimit = 100_000, depthLimit = 1_000, memoryLimit = 64 * 1024 * 1024 } = {}) {
     if (![matchLimit, depthLimit, memoryLimit].every((n) => Number.isSafeInteger(n) && n > 0))
@@ -97,6 +98,7 @@ export async function createPCRE2Backend(module, { matchLimit = 100_000, depthLi
     let cachedMatchOwned = false;
     const cachedLargeMatchInputs = new Map();
     let cachedLargeMatchInputBytes = 0;
+    let reusableLargeMatchInput;
     function textAt(ptr, capacity) {
         const bytes = mem().subarray(ptr, ptr + capacity);
         const nul = bytes.indexOf(0);
@@ -125,30 +127,42 @@ export async function createPCRE2Backend(module, { matchLimit = 100_000, depthLi
             if (cached) {
                 cachedLargeMatchInputs.delete(value);
                 cachedLargeMatchInputs.set(value, cached);
-                return { ...cached, owned: false };
+                return { ptr: cached.ptr, length: cached.length, owned: false };
             }
             if (length <= MATCH_INPUT_CACHE_LIMIT &&
-                length <= MATCH_INPUT_CACHE_MAX_BYTES) {
+                length + 1 <= MATCH_INPUT_CACHE_MAX_BYTES) {
                 while (cachedLargeMatchInputs.size >= MATCH_INPUT_CACHE_MAX_ENTRIES ||
-                    cachedLargeMatchInputBytes + length > MATCH_INPUT_CACHE_MAX_BYTES) {
+                    cachedLargeMatchInputBytes + length + 1 > MATCH_INPUT_CACHE_MAX_BYTES) {
                     const oldest = cachedLargeMatchInputs.keys().next().value;
                     if (oldest === undefined)
                         break;
                     const entry = cachedLargeMatchInputs.get(oldest);
                     cachedLargeMatchInputs.delete(oldest);
-                    cachedLargeMatchInputBytes -= entry.length;
+                    cachedLargeMatchInputBytes -= entry.capacity;
                     exports.free(entry.ptr);
                 }
-                const ptr = allocate(length + 1);
+                let ptr;
+                let capacity;
+                if (reusableLargeMatchInput && reusableLargeMatchInput.capacity >= length + 1) {
+                    ({ ptr, capacity } = reusableLargeMatchInput);
+                    reusableLargeMatchInput = undefined;
+                }
+                else {
+                    ptr = allocate(length + 1);
+                    capacity = length + 1;
+                }
                 try {
                     writeByteString(value, ptr, length);
                 }
                 catch (error) {
-                    exports.free(ptr);
+                    if (capacity <= MATCH_INPUT_REUSE_LIMIT)
+                        reusableLargeMatchInput = { ptr, capacity };
+                    else
+                        exports.free(ptr);
                     throw error;
                 }
-                cachedLargeMatchInputs.set(value, { ptr, length });
-                cachedLargeMatchInputBytes += length;
+                cachedLargeMatchInputs.set(value, { ptr, length, capacity });
+                cachedLargeMatchInputBytes += capacity;
                 return { ptr, length, owned: false };
             }
             return writeBinary(value);
@@ -182,10 +196,21 @@ export async function createPCRE2Backend(module, { matchLimit = 100_000, depthLi
         reset() {
             if (cachedMatchOwned)
                 exports.free(cachedMatchPtr);
+            let reusable = reusableLargeMatchInput;
+            for (const entry of cachedLargeMatchInputs.values()) {
+                if (entry.capacity <= MATCH_INPUT_REUSE_LIMIT && (!reusable || entry.capacity > reusable.capacity))
+                    reusable = { ptr: entry.ptr, capacity: entry.capacity };
+            }
             for (const { ptr } of cachedLargeMatchInputs.values())
-                exports.free(ptr);
+                if (ptr !== reusable?.ptr)
+                    exports.free(ptr);
+            if (reusableLargeMatchInput && reusableLargeMatchInput.ptr !== reusable?.ptr)
+                exports.free(reusableLargeMatchInput.ptr);
             cachedLargeMatchInputs.clear();
             cachedLargeMatchInputBytes = 0;
+            reusableLargeMatchInput = reusable;
+            if (reusable)
+                mem().fill(0, reusable.ptr, reusable.ptr + reusable.capacity);
             cachedMatchValue = undefined;
             cachedMatchPtr = 0;
             cachedMatchLength = 0;

@@ -5,13 +5,554 @@ import { asciiLower } from "./bytes.js";
  * Capturing, lookaround, backtracking controls, backreferences, extended
  * character classes, and ambiguous repeated groups stay on PCRE2.
  */
-export type FastRegex = { test(value: string): boolean | undefined };
+export type FastRegexHelpers = {
+  lowercase(value: string): string;
+  isByteString(value: string): boolean;
+  isAscii(value: string): boolean;
+};
+export type FastRegex = {
+  usesHelpers?: boolean;
+  test(value: string, helpers?: FastRegexHelpers): boolean | undefined;
+};
 
 export function compileFastRegex(
   source: string,
   phraseFiles?: Record<string, string[]>,
 ): FastRegex | undefined {
-  return compileNativeFastRegex(source, phraseFiles);
+  return (
+    compileNativeFastRegex(source, phraseFiles) ??
+    compileRequiredLiteralPrefilter(source) ??
+    compilePrefixLiteralPrefilter(source)
+  );
+}
+
+type RegexLiteralCondition = {
+  exact?: string | undefined;
+  required?: string[] | undefined;
+  prefix?: string;
+  suffix?: string;
+};
+
+/** Derive a necessary literal witness from ordinary regex structure; unknown syntax fails open. */
+function compileRequiredLiteralPrefilter(source: string): FastRegex | undefined {
+  if (
+    source.length > 65536 ||
+    /[^\x00-\x7f]/.test(source) ||
+    source.includes("(?#")
+  ) return undefined;
+  let offset = 0;
+  let caseless = false;
+  while (true) {
+    const flags = /^\(\?([is]+)\)/.exec(source.slice(offset));
+    if (!flags) break;
+    caseless ||= flags[1]!.includes("i");
+    offset += flags[0].length;
+  }
+
+  const literalTokens = (value: string): string[] =>
+    [...new Set(value.match(/[0-9A-Z_a-z]{2,}/gi) ?? [])];
+  const literal = (value: string): RegexLiteralCondition => ({
+    exact: value,
+    required: literalTokens(value),
+    prefix: value,
+    suffix: value,
+  });
+  const empty = (): RegexLiteralCondition => ({ exact: "", prefix: "", suffix: "" });
+  const unknown = (): RegexLiteralCondition => ({ exact: undefined, prefix: "", suffix: "" });
+
+  function chooseRequired(
+    left: string[] | undefined,
+    right: string[] | undefined,
+  ): string[] | undefined {
+    if (!left?.length) return right;
+    if (!right?.length) return left;
+    const score = (items: string[]) => {
+      const shortest = Math.min(...items.map((item) => item.length));
+      return shortest * 1024 - items.length;
+    };
+    return score(left) >= score(right) ? left : right;
+  }
+
+  function concatenate(
+    left: RegexLiteralCondition,
+    right: RegexLiteralCondition,
+  ): RegexLiteralCondition {
+    const exact =
+      left.exact !== undefined && right.exact !== undefined
+        ? left.exact + right.exact
+        : undefined;
+    const leftSuffix = left.suffix ?? "";
+    const rightPrefix = right.prefix ?? "";
+    const prefix = left.exact !== undefined ? left.exact + rightPrefix : left.prefix ?? "";
+    const suffix = right.exact !== undefined ? leftSuffix + right.exact : right.suffix ?? "";
+    let required = chooseRequired(left.required, right.required);
+    required = chooseRequired(required, literalTokens(leftSuffix + rightPrefix));
+    required = chooseRequired(required, literalTokens(prefix));
+    required = chooseRequired(required, literalTokens(suffix));
+    if (exact !== undefined) required = chooseRequired(required, literalTokens(exact));
+    return { exact, required, prefix, suffix };
+  }
+
+  function alternate(branches: RegexLiteralCondition[]): RegexLiteralCondition {
+    if (!branches.length) return unknown();
+    const first = branches[0]!;
+    const exact =
+      first.exact !== undefined && branches.every((branch) => branch.exact === first.exact)
+        ? first.exact
+        : undefined;
+    const prefixParts = branches.map((branch) => branch.prefix ?? "");
+    let prefix = prefixParts[0] ?? "";
+    for (const part of prefixParts.slice(1)) {
+      let length = 0;
+      while (length < prefix.length && length < part.length && prefix[length] === part[length]) length++;
+      prefix = prefix.slice(0, length);
+    }
+    const suffixParts = branches.map((branch) => branch.suffix ?? "");
+    let suffix = suffixParts[0] ?? "";
+    for (const part of suffixParts.slice(1)) {
+      let length = 0;
+      while (
+        length < suffix.length &&
+        length < part.length &&
+        suffix[suffix.length - length - 1] === part[part.length - length - 1]
+      ) length++;
+      suffix = suffix.slice(suffix.length - length);
+    }
+    const required = branches.every((branch) => branch.required?.length)
+      ? [...new Set(branches.flatMap((branch) => branch.required!))]
+      : undefined;
+    const witnesses = chooseRequired(required, literalTokens(prefix));
+    return {
+      exact,
+      required: chooseRequired(witnesses, literalTokens(suffix)),
+      prefix,
+      suffix,
+    };
+  }
+
+  function skipEscape(): boolean {
+    if (source[offset] !== "\\" || offset + 1 >= source.length) return false;
+    offset += 2;
+    const escaped = source[offset - 1]!;
+    if ((escaped === "x" || escaped === "u" || escaped === "o" || escaped === "p" || escaped === "P" || escaped === "N") && source[offset] === "{") {
+      const close = source.indexOf("}", offset + 1);
+      if (close < 0) return false;
+      offset = close + 1;
+    } else if (escaped === "c" && offset < source.length) {
+      offset++;
+    }
+    return true;
+  }
+
+  function skipGroup(): boolean {
+    let depth = 0;
+    let inClass = false;
+    let classFirst = false;
+    while (offset < source.length) {
+      const ch = source[offset]!;
+      if (ch === "\\") {
+        if (!skipEscape()) return false;
+        continue;
+      }
+      if (inClass) {
+        // POSIX classes, collating elements, and literal nested '[' forms are
+        // intentionally left to PCRE2; their closing-bracket rules vary.
+        if (ch === "[") return false;
+        if (ch === "]" && !classFirst) inClass = false;
+        else if (ch !== "^" || !classFirst) classFirst = false;
+        offset++;
+        continue;
+      }
+      if (ch === "[") {
+        inClass = true;
+        classFirst = true;
+        offset++;
+      } else if (ch === "(") {
+        depth++;
+        offset++;
+      } else if (ch === ")") {
+        offset++;
+        if (--depth === 0) return true;
+      } else offset++;
+    }
+    return false;
+  }
+
+  function parseClass(): RegexLiteralCondition | undefined {
+    offset++;
+    let first = true;
+    while (offset < source.length) {
+      const ch = source[offset]!;
+      if (ch === "\\") {
+        if (!skipEscape()) return undefined;
+        first = false;
+      } else if (ch === "[") return undefined;
+      else if (ch === "]" && !first) {
+        offset++;
+        return unknown();
+      } else {
+        if (ch !== "^" || !first) first = false;
+        offset++;
+      }
+    }
+    return undefined;
+  }
+
+  function parseEscape(): RegexLiteralCondition | undefined {
+    offset++;
+    const escaped = source[offset++];
+    if (!escaped) return undefined;
+    if (escaped === "x") {
+      if (source[offset] === "{") {
+        const close = source.indexOf("}", offset + 1);
+        if (close < 0) return undefined;
+        const digits = source.slice(offset + 1, close);
+        if (!/^[\da-f]{1,6}$/i.test(digits)) return undefined;
+        offset = close + 1;
+        const point = Number.parseInt(digits, 16);
+        if (point > 0x10ffff) return undefined;
+        const value = String.fromCodePoint(point);
+        return literal(value);
+      }
+      const digits = source.slice(offset, offset + 2);
+      if (!/^[\da-f]{2}$/i.test(digits)) return undefined;
+      offset += 2;
+      const value = String.fromCharCode(Number.parseInt(digits, 16));
+      return literal(value);
+    }
+    if (escaped === "Q") {
+      const end = source.indexOf("\\E", offset);
+      const value = end < 0 ? source.slice(offset) : source.slice(offset, end);
+      offset = end < 0 ? source.length : end + 2;
+      return literal(value);
+    }
+    if (escaped === "E" || "bBAZzGK".includes(escaped)) return empty();
+    if ("dDsSwWhHvVRXC".includes(escaped)) return unknown();
+    if (escaped === "p" || escaped === "P" || escaped === "N") {
+      if (source[offset] === "{") {
+        const close = source.indexOf("}", offset + 1);
+        if (close < 0) return undefined;
+        offset = close + 1;
+      }
+      return unknown();
+    }
+    if (escaped === "n" || escaped === "r" || escaped === "t" || escaped === "f" || escaped === "a" || escaped === "e") {
+      const value = ({ n: "\n", r: "\r", t: "\t", f: "\f", a: "\x07", e: "\x1b" } as Record<string, string>)[escaped]!;
+      return literal(value);
+    }
+    if (escaped === "c") {
+      const control = source[offset++];
+      if (!control) return undefined;
+      const value = String.fromCharCode(control.toUpperCase().charCodeAt(0) & 31);
+      return literal(value);
+    }
+    if (/[0-9]/.test(escaped)) {
+      while (/[0-9]/.test(source[offset] ?? "")) offset++;
+      return unknown();
+    }
+    if (escaped === "k" || escaped === "g") {
+      const open = source[offset];
+      const close = open === "<" ? ">" : open === "{" ? "}" : open === "'" ? "'" : undefined;
+      if (close) {
+        const end = source.indexOf(close, offset + 1);
+        if (end < 0) return undefined;
+        offset = end + 1;
+      }
+      return unknown();
+    }
+    if (/[A-Za-z]/.test(escaped)) return undefined;
+    return literal(escaped);
+  }
+
+  function parseAtom(): RegexLiteralCondition | undefined {
+    const ch = source[offset];
+    if (!ch) return undefined;
+    if (ch === "(") {
+      if (source.startsWith("(?=", offset) || source.startsWith("(?!", offset) || source.startsWith("(?<=", offset) || source.startsWith("(?<!", offset)) {
+        if (!skipGroup()) return undefined;
+        return unknown();
+      }
+      if (source.startsWith("(?:", offset)) offset += 3;
+      else if (source[offset + 1] === "?") return undefined;
+      else offset++;
+      const nested = parseAlternatives(true);
+      if (!nested || source[offset] !== ")") return undefined;
+      offset++;
+      return nested;
+    }
+    if (ch === "[") return parseClass();
+    if (ch === "\\") return parseEscape();
+    if (ch === "." || ch === "^") {
+      offset++;
+      return ch === "^" ? empty() : unknown();
+    }
+    if (ch === "$") {
+      offset++;
+      return empty();
+    }
+    if (ch === "*" || ch === "+" || ch === "?") return undefined;
+    offset++;
+    return literal(ch);
+  }
+
+  function parseSequence(): RegexLiteralCondition | undefined {
+    let result: RegexLiteralCondition = empty();
+    while (offset < source.length && source[offset] !== "|" && source[offset] !== ")") {
+      const parsedPart = parseAtom();
+      if (!parsedPart) return undefined;
+      let part: RegexLiteralCondition = parsedPart;
+      const quantifier = source[offset];
+      if (quantifier === "?" || quantifier === "*") {
+        offset++;
+        part = unknown();
+      } else if (quantifier === "+") {
+        offset++;
+        part = {
+          exact: undefined,
+          required: chooseRequired(
+            chooseRequired(part.required, literalTokens(part.prefix ?? "")),
+            literalTokens(part.suffix ?? ""),
+          ),
+          prefix: part.prefix ?? "",
+          suffix: part.suffix ?? "",
+        };
+      } else if (quantifier === "{") {
+        const match = /^\{(\d+)(?:,(\d*))?\}/.exec(source.slice(offset));
+        if (match) {
+          const minimum = Number(match[1]);
+          offset += match[0].length;
+          if (source[offset] === "?" || source[offset] === "+") offset++;
+          part = minimum === 0
+            ? unknown()
+            : {
+                exact: undefined,
+                required: chooseRequired(
+                  chooseRequired(part.required, literalTokens(part.prefix ?? "")),
+                  literalTokens(part.suffix ?? ""),
+                ),
+                prefix: part.prefix ?? "",
+                suffix: part.suffix ?? "",
+              };
+        } else if (/^\{(?:\d|,)/.test(source.slice(offset))) return undefined;
+      }
+      if (source[offset] === "?") offset++;
+      result = concatenate(result, part);
+    }
+    return result;
+  }
+
+  function parseAlternatives(nested: boolean): RegexLiteralCondition | undefined {
+    const branches: RegexLiteralCondition[] = [];
+    while (true) {
+      const branch = parseSequence();
+      if (!branch) return undefined;
+      branches.push(branch);
+      if (source[offset] !== "|") break;
+      offset++;
+    }
+    if (!nested && source[offset] === ")") return undefined;
+    return alternate(branches);
+  }
+
+  const parsed = parseAlternatives(false);
+  const tokens = parsed?.required;
+  if (
+    offset !== source.length ||
+    !tokens?.length ||
+    tokens.length > 64 ||
+    tokens.some((token) => token.length < 3)
+  ) return undefined;
+  const searchTerms = [...new Set(tokens)]
+    .map((token) => (caseless ? token.toLowerCase() : token));
+  const alternatives = searchTerms
+    .map(escapeRegexLiteral)
+    .join("|");
+  if (!alternatives || alternatives.length > 1024) return undefined;
+  try {
+    const search = new RegExp(`(?:${alternatives})`);
+    return {
+      usesHelpers: true,
+      test(value, helpers) {
+        if (!(helpers?.isAscii(value) ?? !/[^\x00-\x7f]/.test(value))) return undefined;
+        const searchable = caseless
+          ? (helpers?.lowercase(value) ?? asciiLower(value))
+          : value;
+        const found =
+          searchTerms.length === 1
+            ? searchable.includes(searchTerms[0]!)
+            : search.test(searchable);
+        return found ? undefined : false;
+      },
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Keep a necessary literal from the straight-line pattern prefix when later PCRE syntax is unknown. */
+function compilePrefixLiteralPrefilter(source: string): FastRegex | undefined {
+  if (source.length > 65536 || /[^\x00-\x7f]/.test(source) || source.includes("(?#"))
+    return undefined;
+  let offset = 0;
+  let caseless = false;
+  while (true) {
+    const flags = /^\(\?([is]+)\)/.exec(source.slice(offset));
+    if (!flags) break;
+    caseless ||= flags[1]!.includes("i");
+    offset += flags[0].length;
+  }
+  let groupDepth = 0;
+  let inClass = false;
+  let classFirst = false;
+  for (let i = offset; i < source.length; i++) {
+    const char = source[i]!;
+    if (char === "\\") {
+      const escaped = source[++i];
+      if (escaped === undefined) break;
+      if (escaped === "Q") {
+        const end = source.indexOf("\\E", i + 1);
+        if (end < 0) break;
+        i = end + 1;
+      } else if (["x", "u", "o", "p", "P", "N"].includes(escaped) && source[i + 1] === "{") {
+        const end = source.indexOf("}", i + 2);
+        if (end < 0) return undefined;
+        i = end;
+      }
+      continue;
+    }
+    if (inClass) {
+      if (char === "[" && [":", ".", "="].includes(source[i + 1] ?? "")) {
+        const end = source.indexOf(`${source[i + 1]}]`, i + 2);
+        if (end < 0) return undefined;
+        i = end + 1;
+        classFirst = false;
+      } else if (char === "]" && !classFirst) inClass = false;
+      else if (char !== "^" || !classFirst) classFirst = false;
+      continue;
+    }
+    if (char === "[") {
+      inClass = true;
+      classFirst = true;
+    } else if (char === "(") groupDepth++;
+    else if (char === ")") groupDepth = Math.max(0, groupDepth - 1);
+    else if (char === "|" && groupDepth === 0) return undefined;
+  }
+
+  let run = "";
+  let witness = "";
+  const flush = () => {
+    if (run.length > witness.length) witness = run;
+    run = "";
+  };
+  const skipClass = () => {
+    offset++;
+    let first = true;
+    while (offset < source.length) {
+      const char = source[offset]!;
+      if (char === "\\") {
+        if (offset + 1 >= source.length) return false;
+        offset += 2;
+        first = false;
+      } else if (char === "[") return false;
+      else if (char === "]" && !first) {
+        offset++;
+        return true;
+      } else {
+        if (char !== "^" || !first) first = false;
+        offset++;
+      }
+    }
+    return false;
+  };
+  const consumeLiteralQuantifier = () => {
+    const quantifier = source[offset];
+    if (quantifier === "?" || quantifier === "*") {
+      run = run.slice(0, -1);
+      flush();
+      offset++;
+      if (source[offset] === "?") offset++;
+      return true;
+    }
+    if (quantifier === "+") {
+      offset++;
+      if (source[offset] === "?" || source[offset] === "+") offset++;
+      return true;
+    }
+    if (quantifier === "{") {
+      const parsed = /^\{(\d+)(?:,(\d*))?\}/.exec(source.slice(offset));
+      if (!parsed) {
+        run = run.slice(0, -1);
+        flush();
+        return false;
+      }
+      if (Number(parsed[1]) === 0) {
+        run = run.slice(0, -1);
+        flush();
+      }
+      offset += parsed[0].length;
+      if (source[offset] === "?" || source[offset] === "+") offset++;
+    }
+    return true;
+  };
+
+  while (offset < source.length) {
+    const char = source[offset]!;
+    if (char === "\\") {
+      if (++offset >= source.length) break;
+      const escaped = source[offset]!;
+      if (/[A-Za-z]/.test(escaped)) {
+        if ("bBAZzGK".includes(escaped)) {
+          offset++;
+          continue;
+        }
+        if (escaped === "n" || escaped === "r" || escaped === "t" || escaped === "f") {
+          run += ({ n: "\n", r: "\r", t: "\t", f: "\f" } as Record<string, string>)[escaped]!;
+          offset++;
+          continue;
+        }
+        break;
+      }
+      run += escaped;
+      offset++;
+      if (!consumeLiteralQuantifier()) break;
+      continue;
+    }
+    if (char === "[") {
+      flush();
+      if (!skipClass()) break;
+      continue;
+    }
+    if (char === ".") {
+      flush();
+      offset++;
+      continue;
+    }
+    if (char === "^" || char === "$") {
+      offset++;
+      continue;
+    }
+    if (char === "|") {
+      run = "";
+      witness = "";
+      break;
+    }
+    if (char === "*" || char === "+" || char === "?" || char === "{" || char === "}" || char === "(" || char === ")")
+      break;
+    run += char;
+    offset++;
+    if (!consumeLiteralQuantifier()) break;
+  }
+  flush();
+  if (!witness) return undefined;
+  const term = caseless ? witness.toLowerCase() : witness;
+  return {
+    usesHelpers: true,
+    test(value, helpers) {
+      if (!(helpers?.isAscii(value) ?? !/[^\x00-\x7f]/.test(value))) return undefined;
+      const searchable = caseless ? (helpers?.lowercase(value) ?? asciiLower(value)) : value;
+      return searchable.includes(term) ? undefined : false;
+    },
+  };
 }
 
 function compileNativeFastRegex(
@@ -23,8 +564,9 @@ function compileNativeFastRegex(
   if (source.length > 65536 || /[^\x00-\x7f]/.test(source)) return undefined;
   if (source === "(?i)<script[^>]*>[\\s\\S]*?")
     return {
-      test(value) {
-        const lowered = asciiLower(value);
+      usesHelpers: true,
+      test(value, helpers) {
+        const lowered = helpers?.lowercase(value) ?? asciiLower(value);
         const start = lowered.indexOf("<script");
         return start >= 0 && lowered.indexOf(">", start + 7) >= 0;
       },
@@ -238,7 +780,7 @@ function compileNativeFastRegex(
     if (char === "{") {
       const quantifier = /^\{(\d+)(?:,(\d*))?\}/.exec(source.slice(i));
       if (!quantifier) {
-        if (/^\{\d/.test(source.slice(i))) return undefined;
+        if (/^\{(?:\d|,)/.test(source.slice(i))) return undefined;
         pattern += "\\{";
         markAtom();
         continue;
@@ -308,11 +850,128 @@ function compileKnownCrsPrefilter(
 ): FastRegex | undefined {
   if (hasPatternFingerprint(source, 8560, 0x81197a4f))
     return {
-      test(value) {
-        if (!isByteString(value)) return undefined;
+      usesHelpers: true,
+      test(value, helpers) {
+        if (!(helpers?.isByteString(value) ?? isByteString(value))) return undefined;
         return /[\x09-\x0d\x20$&),<>|]/.test(value) ? undefined : false;
       },
     };
+
+  if (hasPatternFingerprint(source, 3300, 0x32ede63b)) {
+    const shellCommands = Object.entries(phraseFiles ?? {}).find(([name]) =>
+      name.endsWith("/unix-shell.data") || name === "unix-shell.data",
+    )?.[1];
+    if (!shellCommands?.length) return undefined;
+    const hasTerminalShellCommand = compileTerminalShellCommandSearch(shellCommands);
+    if (!hasTerminalShellCommand) return undefined;
+    return {
+      usesHelpers: true,
+      test(value, helpers) {
+        if (!(helpers?.isByteString(value) ?? isByteString(value)) || !(helpers?.isAscii(value) ?? !/[^\x00-\x7f]/.test(value))) return undefined;
+        if (/[\x22\x27\x28\x29\x2f\x5b\x5c\x5d\x24\x26\x7c\x3c\x3e\x60]/.test(value))
+          return undefined;
+        return hasTerminalShellCommand(value) || /mysql[^\x09-\x0d\x20]{1,10}[0-9A-Z_a-z]$/i.test(value)
+          ? undefined
+          : false;
+      },
+    };
+  }
+
+  if (hasPatternFingerprint(source, 5137, 0x43d6de04)) {
+    const commandSearch = compilePowerShellCommandSearch(source);
+    if (!commandSearch) return undefined;
+    return {
+      usesHelpers: true,
+      test(value, helpers) {
+        if (!(helpers?.isByteString(value) ?? isByteString(value)) || !(helpers?.isAscii(value) ?? !/[^\x00-\x7f]/.test(value))) return undefined;
+        return commandSearch.test(value) ? undefined : false;
+      },
+    };
+  }
+
+  if (hasPatternFingerprint(source, 35, 0x674be211))
+    return {
+      usesHelpers: true,
+      test(value, helpers) {
+        if (!(helpers?.isByteString(value) ?? isByteString(value))) return undefined;
+        return /[\x22\x27\x60]/.test(value) ? undefined : false;
+      },
+    };
+
+  if (hasPatternFingerprint(source, 146, 0x938b67dc))
+    return {
+      usesHelpers: true,
+      test(value, helpers) {
+        if (!(helpers?.isByteString(value) ?? isByteString(value))) return undefined;
+        return /(?:eval|set|new|alert|atob|btoa|prompt|import|confirm|console|fetch)/i.test(value)
+          ? undefined
+          : false;
+      },
+    };
+
+  if (hasPatternFingerprint(source, 165, 0x7095caea))
+    return {
+      usesHelpers: true,
+      test(value, helpers) {
+        if (!(helpers?.isByteString(value) ?? isByteString(value))) return undefined;
+        return /[\x22\x27\x60]/.test(value) || /json_extract/i.test(value) ? undefined : false;
+      },
+    };
+
+  if (hasPatternFingerprint(source, 199, 0x749881cf))
+    return {
+      usesHelpers: true,
+      test(value, helpers) {
+        if (!(helpers?.isByteString(value) ?? isByteString(value))) return undefined;
+        return value.includes("$") ? undefined : false;
+      },
+    };
+
+  if (hasPatternFingerprint(source, 503, 0x7c1574d8))
+    return {
+      usesHelpers: true,
+      test(value, helpers) {
+        if (!(helpers?.isByteString(value) ?? isByteString(value))) return undefined;
+        return /[\x22\x27\x60]/.test(value) ||
+          /(?:having|select|union|connection_id|current_user|database|schema|user|exec|from|into|dump|out|xp_cmdshell|iif)/i.test(value)
+          ? undefined
+          : false;
+      },
+    };
+
+  if (hasPatternFingerprint(source, 649, 0x38df717b))
+    return {
+      usesHelpers: true,
+      test(value, helpers) {
+        if (!(helpers?.isByteString(value) ?? isByteString(value))) return undefined;
+        if (/(?:javascript:|data:|@)/i.test(value)) return undefined;
+        const lower = helpers?.lowercase(value) ?? asciiLower(value);
+        return lower.includes("-") && "mozbinding:".split("").every((ch) => lower.includes(ch))
+          ? undefined
+          : false;
+      },
+    };
+
+  if (
+    hasPatternFingerprint(source, 8550, 0xa0304f6e) ||
+    hasPatternFingerprint(source, 10672, 0x5e850974)
+  ) {
+    const shellCommands = Object.entries(phraseFiles ?? {}).find(([name]) =>
+      name.endsWith("/unix-shell.data") || name === "unix-shell.data",
+    )?.[1];
+    if (!shellCommands?.length) return undefined;
+    const commandSearch = compileShellCommandSearch(shellCommands);
+    if (!commandSearch) return undefined;
+    return {
+      usesHelpers: true,
+      test(value, helpers) {
+        if (!(helpers?.isByteString(value) ?? isByteString(value)) || !(helpers?.isAscii(value) ?? !/[^\x00-\x7f]/.test(value))) return undefined;
+        if (/[\x22\x27\x28\x29\x2f\x5b\x5c\x5d\x24\x26\x7c\x3c\x3e\x60]/.test(value))
+          return undefined;
+        return commandSearch(value) ? undefined : false;
+      },
+    };
+  }
 
   if (hasPatternFingerprint(source, 7382, 0x77ec30e5)) {
     const shellList = Object.entries(phraseFiles ?? {}).find(([name]) =>
@@ -324,24 +983,35 @@ function compileKnownCrsPrefilter(
       const slash = trimmed.lastIndexOf("/");
       return asciiLower(slash < 0 ? trimmed : trimmed.slice(slash + 1));
     }).filter(Boolean))];
-    const alternatives = commands.map(escapeRegexLiteral).join("|");
-    if (!alternatives || alternatives.length > 32768) return undefined;
-    const commandSearch = new RegExp(`(?:${alternatives})`, "i");
+    const longCommands = commands.filter((command) => command.length >= 3);
+    const shortCommands = commands.filter((command) => command.length < 3);
+    const longAlternatives = longCommands.map(escapeRegexLiteral).join("|");
+    const shortAlternatives = shortCommands.map(escapeRegexLiteral).join("|");
+    if ((!longAlternatives && !shortAlternatives) || longAlternatives.length + shortAlternatives.length > 32768)
+      return undefined;
+    const longCommandSearch = longAlternatives
+      ? new RegExp(`(?:^|[^0-9A-Z_a-z])(?:${longAlternatives})`, "i")
+      : undefined;
+    const shortCommandSearch = shortAlternatives
+      ? new RegExp(`(?:^|[^0-9A-Z_a-z])(?:${shortAlternatives})(?=$|[^0-9A-Z_a-z])`, "i")
+      : undefined;
     return {
-      test(value) {
-        if (!isByteString(value) || /[^\x00-\x7f]/.test(value)) return undefined;
+      usesHelpers: true,
+      test(value, helpers) {
+        if (!(helpers?.isByteString(value) ?? isByteString(value)) || !(helpers?.isAscii(value) ?? !/[^\x00-\x7f]/.test(value))) return undefined;
         if (/[\x22\x27\x28\x29\x2f\x5b\x5c\x5d\x24\x26\x7c\x3c\x3e\x60]/.test(value))
           return undefined;
-        return commandSearch.test(value) ? undefined : false;
+        return longCommandSearch?.test(value) || shortCommandSearch?.test(value) ? undefined : false;
       },
     };
   }
 
   if (hasPatternFingerprint(source, 1457, 0x273775e1))
     return {
-      test(value) {
-        if (!isByteString(value)) return undefined;
-        const lower = asciiLower(value);
+      usesHelpers: true,
+      test(value, helpers) {
+        if (!(helpers?.isByteString(value) ?? isByteString(value))) return undefined;
+        const lower = helpers?.lowercase(value) ?? asciiLower(value);
         if (canMatchLeadingJsonSqlBranch(lower)) return undefined;
         if (
           (containsOneOf(lower, ["alter", "create", "truncate", "update", "rename", "delete", "desc", "insert", "select", "load"]) &&
@@ -358,9 +1028,10 @@ function compileKnownCrsPrefilter(
 
   if (hasPatternFingerprint(source, 179, 0xf2b82cf2))
     return {
-      test(value) {
-        if (!isByteString(value)) return undefined;
-        const lower = asciiLower(value);
+      usesHelpers: true,
+      test(value, helpers) {
+        if (!(helpers?.isByteString(value) ?? isByteString(value))) return undefined;
+        const lower = helpers?.lowercase(value) ?? asciiLower(value);
         if (
           containsOneOf(lower, ["xlink:href", "xhtml", "xmlns", "data:text/html", "formaction", "@import", ";base64"]) ||
           (lower.includes("pattern") && lower.includes("=")) ||
@@ -373,8 +1044,9 @@ function compileKnownCrsPrefilter(
 
   if (hasPatternFingerprint(source, 1520, 0x29c7c732))
     return {
-      test(value) {
-        if (!isByteString(value)) return undefined;
+      usesHelpers: true,
+      test(value, helpers) {
+        if (!(helpers?.isByteString(value) ?? isByteString(value))) return undefined;
         if (
           [
             "_$$ND_FUNC$$_",
@@ -421,6 +1093,152 @@ function containsOneOf(value: string, tokens: string[]): boolean {
 
 function escapeRegexLiteral(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function compileTerminalShellCommandSearch(shellCommands: string[]): ((value: string) => boolean) | undefined {
+  type Node = { next: Map<number, Node>; terminal: boolean };
+  const root: Node = { next: new Map(), terminal: false };
+  for (const entry of shellCommands) {
+    const trimmed = entry.trim();
+    const slash = trimmed.lastIndexOf("/");
+    const command = asciiLower(slash < 0 ? trimmed : trimmed.slice(slash + 1));
+    if (!command) continue;
+    let node = root;
+    for (let i = command.length - 1; i >= 0; i--) {
+      const code = command.charCodeAt(i);
+      let next = node.next.get(code);
+      if (!next) {
+        next = { next: new Map(), terminal: false };
+        node.next.set(code, next);
+      }
+      node = next;
+    }
+    node.terminal = true;
+  }
+  if (root.next.size === 0) return undefined;
+  return (value) => {
+    let node = root;
+    for (let i = value.length - 1; i >= 0; i--) {
+      let code = value.charCodeAt(i);
+      if (code >= 65 && code <= 90) code += 32;
+      const next = node.next.get(code);
+      if (!next) return false;
+      node = next;
+      if (node.terminal) return true;
+    }
+    return false;
+  };
+}
+
+function compileShellCommandSearch(shellCommands: string[]): ((value: string) => boolean) | undefined {
+  const commands = [...new Set(shellCommands.map((entry) => {
+    const trimmed = entry.trim();
+    const slash = trimmed.lastIndexOf("/");
+    return asciiLower(slash < 0 ? trimmed : trimmed.slice(slash + 1));
+  }).filter(Boolean))];
+  const longCommands = commands.filter((command) => command.length >= 3);
+  const shortCommands = commands.filter((command) => command.length < 3);
+  const longAlternatives = longCommands.map(escapeRegexLiteral).join("|");
+  const shortAlternatives = shortCommands.map(escapeRegexLiteral).join("|");
+  if ((!longAlternatives && !shortAlternatives) || longAlternatives.length + shortAlternatives.length > 32768)
+    return undefined;
+  try {
+    const longSearch = longAlternatives ? new RegExp(`(?:${longAlternatives})`, "i") : undefined;
+    const shortSearch = shortAlternatives
+      ? new RegExp(`(?:^|[^0-9A-Z_a-z])(?:${shortAlternatives})(?=$|[^0-9A-Z_a-z])`, "i")
+      : undefined;
+    return (value) => Boolean(longSearch?.test(value) || shortSearch?.test(value));
+  } catch {
+    return undefined;
+  }
+}
+
+function compilePowerShellCommandSearch(source: string): RegExp | undefined {
+  const prefix = "(?i)(?:^|[^\\-0-9a-z])(?:";
+  const suffix = ")(?:$|[^\\-0-9a-z])";
+  if (!source.startsWith(prefix) || !source.endsWith(suffix)) return undefined;
+  const commands = expandLiteralRegexAlternatives(source.slice(prefix.length, -suffix.length));
+  if (!commands?.length) return undefined;
+  const alternatives = [...new Set(commands)].map(escapeRegexLiteral).join("|");
+  if (!alternatives || alternatives.length > 32768) return undefined;
+  try {
+    return new RegExp(`(?:${alternatives})`, "i");
+  } catch {
+    return undefined;
+  }
+}
+
+/** Expand a regex containing only literal text, noncapturing groups, alternation, and optional atoms. */
+function expandLiteralRegexAlternatives(source: string): string[] | undefined {
+  const maxAlternatives = 16384;
+  let offset = 0;
+
+  function combine(left: string[], right: string[]): string[] | undefined {
+    if (left.length * right.length > maxAlternatives) return undefined;
+    const output: string[] = [];
+    for (const a of left) for (const b of right) output.push(a + b);
+    return output;
+  }
+
+  function atom(): string[] | undefined {
+    const ch = source[offset];
+    if (ch === "(") {
+      if (!source.startsWith("(?:", offset)) return undefined;
+      offset += 3;
+      const grouped = alternatives();
+      if (!grouped || source[offset] !== ")") return undefined;
+      offset++;
+      return grouped;
+    }
+    if (ch === "\\") {
+      offset++;
+      const escaped = source[offset++];
+      if (!escaped) return undefined;
+      if (escaped === "x") {
+        const hex = source.slice(offset, offset + 2);
+        if (!/^[\da-f]{2}$/i.test(hex)) return undefined;
+        offset += 2;
+        return [String.fromCharCode(Number.parseInt(hex, 16))];
+      }
+      if (/[0-9A-Za-z]/.test(escaped)) return undefined;
+      return [escaped];
+    }
+    if (!ch || /[()[\].^$*+{}]/.test(ch) || ch.charCodeAt(0) > 0x7f) return undefined;
+    offset++;
+    return [ch];
+  }
+
+  function sequence(): string[] | undefined {
+    let output = [""];
+    while (offset < source.length && source[offset] !== "|" && source[offset] !== ")") {
+      let choices = atom();
+      if (!choices) return undefined;
+      if (source[offset] === "?") {
+        offset++;
+        choices = [...choices, ""];
+      } else if (source[offset] === "*" || source[offset] === "+" || source[offset] === "{") {
+        return undefined;
+      }
+      const joined = combine(output, choices);
+      if (!joined) return undefined;
+      output = joined;
+    }
+    return output;
+  }
+
+  function alternatives(): string[] | undefined {
+    const output: string[] = [];
+    while (true) {
+      const branch = sequence();
+      if (!branch || output.length + branch.length > maxAlternatives) return undefined;
+      output.push(...branch);
+      if (source[offset] !== "|") return output;
+      offset++;
+    }
+  }
+
+  const output = alternatives();
+  return output && offset === source.length ? output : undefined;
 }
 
 function canMatchLeadingJsonSqlBranch(value: string): boolean {

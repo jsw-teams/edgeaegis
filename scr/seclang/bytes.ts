@@ -40,19 +40,35 @@ export function asciiLower(value: string): string {
 
 export function formEntries(value: string, binary = false): [string, string][] {
   if (!value) return [];
-  return (binary ? value : utf8Bytes(value))
-    .split("&")
-    .filter(Boolean)
-    .map((part) => {
-      const at = part.indexOf("=");
-      const decode = (v: string) =>
-        /[%+]/.test(v)
-          ? v.replace(
-              /%([\da-f]{2})|\+/gi,
-              (all, hex) =>
-                hex ? String.fromCharCode(Number.parseInt(hex, 16)) : all === "+" ? " " : all,
-            )
-          : v;
-      return [decode(at < 0 ? part : part.slice(0, at)), decode(at < 0 ? "" : part.slice(at + 1))];
-    });
+  const text = binary ? value : utf8Bytes(value);
+  const decode = (part: string) =>
+    /[%+]/.test(part)
+      ? part.replace(
+          /%([\da-f]{2})|\+/gi,
+          (all, hex) =>
+            hex ? String.fromCharCode(Number.parseInt(hex, 16)) : all === "+" ? " " : all,
+        )
+      : part;
+  const separator = text.indexOf("&");
+  if (separator < 0) {
+    const equals = text.indexOf("=");
+    return [
+      [decode(equals < 0 ? text : text.slice(0, equals)), decode(equals < 0 ? "" : text.slice(equals + 1))],
+    ];
+  }
+  const entries: [string, string][] = [];
+  let start = 0;
+  for (let end = 0; end <= text.length; end++) {
+    if (end !== text.length && text.charCodeAt(end) !== 38) continue;
+    if (end > start) {
+      const equals = text.indexOf("=", start);
+      const hasEquals = equals >= 0 && equals < end;
+      entries.push([
+        decode(hasEquals ? text.slice(start, equals) : text.slice(start, end)),
+        decode(hasEquals ? text.slice(equals + 1, end) : ""),
+      ]);
+    }
+    start = end + 1;
+  }
+  return entries;
 }

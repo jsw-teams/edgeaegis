@@ -3,6 +3,7 @@ import { asciiLower, octets } from "./bytes.js";
 import { defaultUnicodeMap } from "./unicode.js";
 const whitespace = /[\t\n\v\f\r ]/g;
 const fatalUtf8Decoder = new TextDecoder("utf-8", { fatal: true });
+const invalidBase64Input = /[^A-Za-z0-9+\/=\t\n\f\r ]/;
 const byte = (n) => String.fromCharCode(n & 255);
 const unicodeByte = (n) => byte(n >= 0xff01 && n <= 0xff5e ? n - 0xfee0 : n);
 const escapes = {
@@ -82,6 +83,8 @@ export const transformations = {
     hexdecode: (s) => s.replace(/[\da-f]{2}/gi, (n) => byte(Number.parseInt(n, 16))),
     base64encode: (s) => btoa(s),
     base64decode: (s) => {
+        if (invalidBase64Input.test(s))
+            return s;
         try {
             return atob(s);
         }
@@ -90,8 +93,24 @@ export const transformations = {
         }
     },
     base64decodeext: (s) => {
+        const firstPadding = s.indexOf("=");
+        if (firstPadding >= 0) {
+            let paddingCount = 0;
+            for (let i = firstPadding; i < s.length; i++) {
+                const code = s.charCodeAt(i);
+                if (code === 61) {
+                    if (++paddingCount > 2)
+                        return s;
+                }
+                else if (isBase64Code(code))
+                    return s;
+            }
+        }
+        const normalized = s.replace(/[^\da-z+/=]/gi, "");
+        if (normalized.length % 4 === 1)
+            return s;
         try {
-            return atob(s.replace(/[^\da-z+/=]/gi, ""));
+            return atob(normalized);
         }
         catch {
             return s;
@@ -177,6 +196,13 @@ export const transformations = {
     },
     sha1: (s) => String.fromCharCode(...sha1(octets(s))),
 };
+function isBase64Code(code) {
+    return ((code >= 0x30 && code <= 0x39) ||
+        (code >= 0x41 && code <= 0x5a) ||
+        (code >= 0x61 && code <= 0x7a) ||
+        code === 0x2b ||
+        code === 0x2f);
+}
 export function transform(value, pipeline, unicodeMap = defaultUnicodeMap) {
     let result = value;
     for (const name of pipeline) {

@@ -102,6 +102,169 @@ export async function verifyFullCrs(bundle) {
       assert.equal(executeSecLang(compiled, request("/?q=normal")).blocked, false);
       timings.push(performance.now() - start);
     }
+    const prefilterCandidates = new Set([
+      "",
+      "note=ab1_XYZ-",
+      "ab1_XYZ-".repeat(1280).slice(0, 10235),
+      "select * from users",
+      "1 UNION SELECT password FROM users",
+      "<script>alert(1)</script>",
+      "../../../../etc/passwd",
+      ";cat /etc/passwd",
+      "cmd.exe /c whoami",
+      "data:text/html,<svg onload=alert(1)>",
+      "xlink:href",
+      "process.env",
+      "' OR 1=1 --",
+      "a".repeat(10240),
+    ]);
+    for (let n = 0; n < 96; n++) {
+      let value = "";
+      const length = (n * 73) % 256;
+      for (let i = 0; i < length; i++)
+        value += String.fromCharCode((n * 31 + i * 17) % 256);
+      prefilterCandidates.add(value);
+    }
+    let regexPrefilters = 0;
+    let prefilterDifferentials = 0;
+    for (const root of compiled.instructions) {
+      for (let step = root; step?.type === "rule"; step = step.next) {
+        const operator = step.operator;
+        if (operator?.op !== "rx" || !operator.fastRegex) continue;
+        regexPrefilters++;
+        for (const value of prefilterCandidates) {
+          if (operator.fastRegex.test(value) !== false) continue;
+          prefilterDifferentials++;
+          assert.equal(
+            operator.regex.test(value),
+            false,
+            `CRS regex prefilter hid a PCRE2 match for rule ${step.actions.id}`,
+          );
+        }
+      }
+    }
+    const txCacheProgram = compileSecLang(
+      [
+        `SecRule TX:cache_probe "@streq before" "id:99000101,phase:1,pass,setvar:'tx.cache_probe=after%{tx.cache_suffix}'"`,
+        `SecRule TX:dynamic_left "@streq %{tx.dynamic_right}" "id:99000103,phase:1,pass,setvar:tx.dynamic_string_match=1"`,
+        `SecRule TX:dynamic_number "@lt %{tx.dynamic_limit}" "id:99000104,phase:1,pass,setvar:tx.dynamic_numeric_match=1"`,
+        `SecRule TX:dynamic_string_match "@streq 1" "id:99000105,phase:1,pass"`,
+        `SecRule TX:dynamic_numeric_match "@streq 1" "id:99000106,phase:1,pass"`,
+        `SecRule TX:cache_probe "@streq afterok" "id:99000102,phase:1,deny,status:403"`,
+      ].join("\n"),
+      { strict: true, ...(await loadSecLangBackends()) },
+    );
+    try {
+      const txResult = executeSecLang(txCacheProgram, request("/tx-cache"), {
+        tx: {
+          cache_probe: "before",
+          cache_suffix: "ok",
+          dynamic_left: "needle",
+          dynamic_right: "needle",
+          dynamic_number: "9",
+          dynamic_limit: "10",
+        },
+      });
+      assert.equal(txResult.blocked, true, "compiled setvar macro did not update TX state");
+      assert.ok(txResult.matched.includes("99000102"), "compiled setvar macro returned stale data");
+      assert.ok(txResult.matched.includes("99000105"), "dynamic string comparator macro changed behavior");
+      assert.ok(txResult.matched.includes("99000106"), "dynamic numeric comparator macro changed behavior");
+    } finally {
+      txCacheProgram.dispose();
+    }
+    const integerInputs = [
+      "",
+      "0",
+      "12tail",
+      "-12tail",
+      "+7x",
+      "\v\t-0002147483648tail",
+      "2147483647",
+      "2147483648",
+      "-2147483648",
+      "-2147483649",
+      "999999999999999999999999",
+      "-999999999999999999999999",
+      "++1",
+      "  +",
+      "  -0x10",
+    ];
+    const integerOperands = ["-2147483648", "-1", "0", "1", "2147483647", "2147483648", "7tail"];
+    const integerOperators = ["eq", "lt", "le", "gt", "ge"];
+    const integerRules = integerOperators.flatMap((operator) =>
+      integerOperands.map(
+        (operand, index) =>
+          `SecRule ARGS:integer_probe "@${operator} ${operand}" "id:${99000200 + integerOperands.indexOf(operand) + integerOperators.indexOf(operator) * integerOperands.length},phase:1,pass"`,
+      ),
+    );
+    const integerProgram = compileSecLang(integerRules.join("\n"), {
+      strict: true,
+      ...(await loadSecLangBackends()),
+    });
+    const referenceInteger = (value) => {
+      const match = /^[\t\n\v\f\r ]*([+-]?\d+)/.exec(String(value));
+      const number = match ? Number(match[1]) : 0;
+      return Number.isInteger(number) && number >= -2147483648 && number <= 2147483647
+        ? number
+        : 0;
+    };
+    try {
+      for (const value of integerInputs) {
+        const result = executeSecLang(integerProgram, request(`/?integer_probe=${encodeURIComponent(value)}`));
+        for (let operatorIndex = 0; operatorIndex < integerOperators.length; operatorIndex++) {
+          const operator = integerOperators[operatorIndex];
+          for (let operandIndex = 0; operandIndex < integerOperands.length; operandIndex++) {
+            const operand = integerOperands[operandIndex];
+            const left = referenceInteger(value);
+            const right = referenceInteger(operand);
+            const expected =
+              operator === "eq"
+                ? left === right
+                : operator === "lt"
+                  ? left < right
+                  : operator === "le"
+                    ? left <= right
+                    : operator === "gt"
+                      ? left > right
+                      : left >= right;
+            const id = String(99000200 + operatorIndex * integerOperands.length + operandIndex);
+            assert.equal(
+              result.matched.includes(id),
+              expected,
+              `integer comparator ${operator} ${operand} changed behavior for ${JSON.stringify(value)}`,
+            );
+          }
+        }
+      }
+    } finally {
+      integerProgram.dispose();
+    }
+    const formBody = `note=${"ab1_XYZ-".repeat(1280).slice(0, 10235)}`;
+    const formRequest = {
+      ...request("/upload"),
+      method: "POST",
+      headers: {
+        host: "example.test",
+        "user-agent": "Mozilla/5.0",
+        accept: "text/html",
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      bodyText: formBody,
+      bodyBytes: new TextEncoder().encode(formBody),
+    };
+    assert.equal(formRequest.bodyBytes.length, 10 * 1024, "Form performance sample must be 10 KiB");
+    for (let i = 0; i < 20; i++)
+      assert.equal(executeSecLang(compiled, formRequest).blocked, false, "Form performance sample blocked");
+    const formBatchTimings = [];
+    for (let batch = 0; batch < 100; batch++) {
+      const start = performance.now();
+      for (let requestIndex = 0; requestIndex < 5; requestIndex++)
+        assert.equal(executeSecLang(compiled, formRequest).blocked, false, "Form performance sample blocked");
+      formBatchTimings.push((performance.now() - start) / 5);
+    }
+    formBatchTimings.sort((a, b) => a - b);
+    const form10KbP95Ms = formBatchTimings[Math.floor(formBatchTimings.length * 0.95)];
+    assert.ok(form10KbP95Ms < 10, `10 KiB form request p95 is ${form10KbP95Ms.toFixed(3)}ms, expected under 10ms`);
     timings.sort((a, b) => a - b);
     const p95 = timings[Math.floor(timings.length * 0.95)];
     assert.ok(p95 < 500, "Full CRS normal-request p95 exceeds the 500ms regression ceiling");
@@ -113,6 +276,9 @@ export async function verifyFullCrs(bundle) {
       attacks: attacks.length,
       responseAttack: 1,
       p95Ms: Number(p95.toFixed(3)),
+      form10KbP95Ms: Number(form10KbP95Ms.toFixed(3)),
+      regexPrefilters,
+      prefilterDifferentials,
       unsupported: 0,
       convertedToIR: false,
     };

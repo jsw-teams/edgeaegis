@@ -1,6 +1,6 @@
 {
   "name": "edgeaegis",
-  "version": "2026.12.7",
+  "version": "2026.12.15",
   "description": "Edge firewall and reverse proxy with the complete native SecLang and OWASP CRS engine.",
   "license": "Apache-2.0",
   "repository": {
@@ -30,7 +30,10 @@
     "tools/copy-seclang-assets.mjs",
     "tools/fetch-with-retry.mjs",
     "tools/sync-native-seclang.mjs",
+    "tools/verify-base64-transforms.mjs",
+    "tools/verify-form-entries.mjs",
     "tools/verify-full-crs.mjs",
+    "tools/verify-regex-prefilter.mjs",
     "tsconfig.json",
     "tsconfig.build.json",
     "functions",
@@ -83,9 +86,12 @@
     "bench": "node src/cli.js bench",
     "build:crs": "node tools/clean-build.mjs && node ./node_modules/typescript/lib/tsc.js -p tsconfig.build.json && node tools/build-crs-bundle.mjs && node tools/copy-seclang-assets.mjs",
     "test:crs": "node tools/verify-full-crs.mjs",
-    "rules:sync": "node tools/sync-native-seclang.mjs",
+    "rules:sync": "npm run build:crs && node tools/sync-native-seclang.mjs",
     "audit:runtime": "node tools/audit-runtime-dependencies.mjs",
-    "test": "npm run audit:runtime && npm run build:crs && npm run test:crs"
+    "test": "npm run audit:runtime && npm run build:crs && npm run test:regex && npm run test:base64 && npm run test:form && npm run test:crs",
+    "test:regex": "node tools/verify-regex-prefilter.mjs",
+    "test:base64": "node tools/verify-base64-transforms.mjs",
+    "test:form": "node tools/verify-form-entries.mjs"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",

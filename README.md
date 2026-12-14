@@ -66,7 +66,7 @@ Refresh the source bundle manually with:
 npm run rules:sync
 ```
 
-This resolves the current upstream release, verifies every downloaded Git blob, compiles every source rule in strict mode, and checks representative inbound and outbound attacks before atomically replacing the checked-in bundle. Transient network errors receive a bounded retry with a timeout and backoff. A failed fetch or validation leaves the last verified bundle in place.
+This resolves the current upstream release, verifies every downloaded Git blob, strictly compiles every source rule, checks representative inbound and outbound attacks, differentially checks regex prefilters against PCRE2, and requires a 10 KiB form-request p95 under 10 ms before atomically replacing the checked-in bundle. The command builds the verifier from current source first, so synchronization cannot use a stale local engine. Transient network errors receive a bounded retry with a timeout and backoff. A failed fetch or validation leaves the last verified bundle in place.
 
 Rule synchronization is manual. Run the commands above after an upstream release and review the generated bundle; eligible changes pushed to `main` are verified and published by `.github/workflows/publish.yml` using npm trusted publishing. There is no scheduled rule-sync workflow.
 

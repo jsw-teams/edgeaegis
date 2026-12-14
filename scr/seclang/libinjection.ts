@@ -1,9 +1,11 @@
 export interface InjectionDetectors {
   sqli(value: string): { matched: boolean; fingerprint: string };
   xss(value: string): boolean;
+  reset?(): void;
 }
 
 const SCRATCH_INPUT_SIZE = 4096;
+const LARGE_INPUT_REUSE_LIMIT = 256 * 1024;
 
 /** Only tokenizer/detector primitives are imported; SecLang execution stays first-party. */
 export async function createInjectionDetectors(
@@ -23,6 +25,7 @@ export async function createInjectionDetectors(
     _initialize?(): void;
   };
   api._initialize?.();
+  const encoder = new TextEncoder();
   const decoder = new TextDecoder();
   let cachedBuffer: ArrayBuffer | null = null;
   let cachedMem = new Uint8Array(0);
@@ -37,19 +40,37 @@ export async function createInjectionDetectors(
   const scratchPtr = api.malloc(SCRATCH_INPUT_SIZE + 1);
   const fpPtr = api.malloc(8);
   if (!scratchPtr || !fpPtr) throw new Error("Libinjection allocation failed");
+  let reusableLargeInput: { ptr: number; capacity: number } | undefined;
 
   function inspect<T>(value: string, fn: (ptr: number, length: number) => T): T {
     const length = value.length;
     if (length > 2 * 1024 * 1024) throw new Error("Libinjection input exceeds limit");
-    const owned = length > SCRATCH_INPUT_SIZE;
-    const ptr = owned ? api.malloc(length + 1) : scratchPtr;
+    let owned = false;
+    let ptr = scratchPtr;
+    if (length > SCRATCH_INPUT_SIZE) {
+      if (length <= LARGE_INPUT_REUSE_LIMIT) {
+        if (!reusableLargeInput || reusableLargeInput.capacity < length + 1) {
+          const next = api.malloc(length + 1);
+          if (!next) throw new Error("Libinjection allocation failed");
+          if (reusableLargeInput) api.free(reusableLargeInput.ptr);
+          reusableLargeInput = { ptr: next, capacity: length + 1 };
+        }
+        ptr = reusableLargeInput.ptr;
+      } else {
+        ptr = api.malloc(length + 1);
+        owned = true;
+      }
+    }
     if (!ptr) throw new Error("Libinjection allocation failed");
     try {
       const view = mem();
-      for (let i = 0; i < length; i++) {
-        const code = value.charCodeAt(i);
-        if (code > 255) throw new Error("SecLang byte string contains a non-byte character");
-        view[ptr + i] = code;
+      const encoded = encoder.encodeInto(value, view.subarray(ptr, ptr + length));
+      if (encoded.read !== length || encoded.written !== length) {
+        for (let i = 0; i < length; i++) {
+          const code = value.charCodeAt(i);
+          if (code > 255) throw new Error("SecLang byte string contains a non-byte character");
+          view[ptr + i] = code;
+        }
       }
       return fn(ptr, length);
     } finally {
@@ -57,6 +78,10 @@ export async function createInjectionDetectors(
     }
   }
   return {
+    reset() {
+      if (reusableLargeInput)
+        mem().fill(0, reusableLargeInput.ptr, reusableLargeInput.ptr + reusableLargeInput.capacity);
+    },
     sqli(value) {
       return inspect(value, (ptr, length) => {
         const rc = api.libinjection_sqli(ptr, length, fpPtr);

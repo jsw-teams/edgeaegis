@@ -51,6 +51,27 @@ export function createPhraseMatcher(phrases: string[]): PhraseMatcher {
   }
 
   let nodes: AcNode[] | undefined;
+  let nativeSearch: RegExp | undefined;
+  let nativeSearchDisabled = false;
+
+  function getNativeSearch(): RegExp | undefined {
+    if (nativeSearch || nativeSearchDisabled) return nativeSearch;
+    let patternLength = phrases.length - 1;
+    for (const phrase of phrases) {
+      patternLength += phrase.length;
+      if (patternLength > 32 * 1024) {
+        nativeSearchDisabled = true;
+        return undefined;
+      }
+    }
+    try {
+      nativeSearch = new RegExp(phrases.map(escapePhrase).join("|"));
+      return nativeSearch;
+    } catch {
+      nativeSearchDisabled = true;
+      return undefined;
+    }
+  }
 
   function build(): AcNode[] {
     const trie: AcNode[] = [{ next: new Map(), fail: 0, best: -1 }];
@@ -77,7 +98,7 @@ export function createPhraseMatcher(phrases: string[]): PhraseMatcher {
       for (const [ch, child] of node.next) {
         queue.push(child);
         let fail = node.fail;
-        while (fail !== 0 && !trie[fail]!.next.has(ch)) fail = trie[fail]!.fail;
+        while (fail !== 0 && trie[fail]!.next.get(ch) === undefined) fail = trie[fail]!.fail;
         const target = trie[fail]!.next.get(ch) ?? 0;
         const childNode = trie[child]!;
         childNode.fail = target;
@@ -93,26 +114,38 @@ export function createPhraseMatcher(phrases: string[]): PhraseMatcher {
   return {
     test(lower: string) {
       if (emptyIndex >= 0) return true;
+      const search = getNativeSearch();
+      if (search) return search.test(lower);
       if (!nodes) nodes = build();
       const trie = nodes;
       let state = 0;
       for (let i = 0; i < lower.length; i++) {
         const ch = lower.charCodeAt(i);
-        while (state !== 0 && !trie[state]!.next.has(ch)) state = trie[state]!.fail;
-        state = trie[state]!.next.get(ch) ?? 0;
+        let next = trie[state]!.next.get(ch);
+        while (state !== 0 && next === undefined) {
+          state = trie[state]!.fail;
+          next = trie[state]!.next.get(ch);
+        }
+        state = next ?? 0;
         if (trie[state]!.best >= 0) return true;
       }
       return false;
     },
     match(lower: string, original: string) {
+      const search = getNativeSearch();
+      if (search && !search.test(lower)) return undefined;
       if (!nodes) nodes = build();
       const trie = nodes;
       let state = 0;
       let bestIndex = emptyIndex;
       for (let i = 0; i < lower.length; i++) {
         const ch = lower.charCodeAt(i);
-        while (state !== 0 && !trie[state]!.next.has(ch)) state = trie[state]!.fail;
-        state = trie[state]!.next.get(ch) ?? 0;
+        let next = trie[state]!.next.get(ch);
+        while (state !== 0 && next === undefined) {
+          state = trie[state]!.fail;
+          next = trie[state]!.next.get(ch);
+        }
+        state = next ?? 0;
         const found = trie[state]!.best;
         if (found >= 0 && (bestIndex < 0 || found < bestIndex)) {
           bestIndex = found;
@@ -125,4 +158,8 @@ export function createPhraseMatcher(phrases: string[]): PhraseMatcher {
       return at < 0 ? undefined : original.slice(at, at + phrase.length);
     },
   };
+}
+
+function escapePhrase(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
