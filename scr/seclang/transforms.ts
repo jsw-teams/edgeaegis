@@ -5,6 +5,7 @@ import { defaultUnicodeMap } from "./unicode.js";
 const whitespace = /[\t\n\v\f\r ]/g;
 const fatalUtf8Decoder = new TextDecoder("utf-8", { fatal: true });
 const invalidBase64Input = /[^A-Za-z0-9+\/=\t\n\f\r ]/;
+const base64Whitespace = /[\t\n\f\r ]/;
 const byte = (n: number) => String.fromCharCode(n & 255);
 const unicodeByte = (n: number) => byte(n >= 0xff01 && n <= 0xff5e ? n - 0xfee0 : n);
 const escapes: Record<string, string> = {
@@ -78,7 +79,7 @@ export const transformations: Record<string, (value: string) => string> = {
   hexdecode: (s) => s.replace(/[\da-f]{2}/gi, (n) => byte(Number.parseInt(n, 16))),
   base64encode: (s) => btoa(s),
   base64decode: (s) => {
-    if (invalidBase64Input.test(s)) return s;
+    if (invalidBase64Input.test(s) || ((s.length & 3) === 1 && !base64Whitespace.test(s))) return s;
     try {
       return atob(s);
     } catch {
