@@ -24,6 +24,7 @@ export function parseBody(
   const files: { name: string; filename: string; size: number }[] = [];
   const partHeaders: [string, string][] = [];
   let xml: XmlDocument | undefined;
+  if (!body && (!bytes || bytes.length === 0)) return { args, files, partHeaders, xml };
   if ((bytes?.length ?? new TextEncoder().encode(body).length) > maxBodyBytes)
     throw new Error("SecLang body limit exceeded");
   const binary = bytes ? (byteString ?? fromOctets(bytes)) : utf8Bytes(body);

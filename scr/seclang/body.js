@@ -18,6 +18,8 @@ export function parseBody(body, headers, processor, bytes, maxBodyBytes = 2 * 10
     const files = [];
     const partHeaders = [];
     let xml;
+    if (!body && (!bytes || bytes.length === 0))
+        return { args, files, partHeaders, xml };
     if ((bytes?.length ?? new TextEncoder().encode(body).length) > maxBodyBytes)
         throw new Error("SecLang body limit exceeded");
     const binary = bytes ? (byteString ?? fromOctets(bytes)) : utf8Bytes(body);

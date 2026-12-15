@@ -105,6 +105,14 @@ export function compileIpGroups(groups = []) {
     }
   }
 
+  if (cidrCount === 0) {
+    return Object.freeze({
+      groupCount: ids.size,
+      cidrCount,
+      match: () => null
+    });
+  }
+
   return Object.freeze({
     groupCount: ids.size,
     cidrCount,

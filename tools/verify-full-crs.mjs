@@ -4,10 +4,23 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compileSecLang, executeSecLang } from "./.build/scr/seclang/index.js";
 import { loadSecLangBackends } from "./.build/scr/seclang/node.js";
+import { parseBody } from "./.build/scr/seclang/body.js";
 import { parseSecLangSyntax } from "./.build/scr/seclang/syntax.js";
 
 /** Required full-corpus gate: any missing data or unsupported statement aborts compilation. */
 export async function verifyFullCrs(bundle) {
+  for (const [contentType, processor] of [
+    ["", ""],
+    ["application/json", "JSON"],
+    ["application/xml", "XML"],
+    ["application/x-www-form-urlencoded", "URLENCODED"],
+    ["multipart/form-data; boundary=not valid", "MULTIPART"],
+  ]) {
+    const headers = new Headers(contentType ? { "content-type": contentType } : {});
+    assert.deepEqual(parseBody("", headers, processor, new Uint8Array()), {
+      args: [], files: [], partHeaders: [], xml: undefined,
+    }, `Empty ${processor || "untyped"} bodies must retain their current parsed shape`);
+  }
   const compiled = compileSecLang(bundle.source, {
     strict: true,
     files: bundle.files,

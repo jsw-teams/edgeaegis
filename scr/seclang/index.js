@@ -1142,7 +1142,6 @@ function values(selector, request, tx, phase, context = {}) {
             ? entries
             : entries.filter(([key]) => selectorKeyMatches(selector, key, context));
     }
-    context.url ??= new URL(request.url);
     context.headers ??=
         request.headers && typeof request.headers.entries === "function"
             ? request.headers
