@@ -87,6 +87,39 @@ for (const { id, matches, misses } of [
   regex.destroy?.();
 }
 
+let targetedRulesVerified = 0;
+for (const { id, matches, misses } of [
+  { id: "932175", matches: ["alias foo=bar", "alias ls=ls"], misses: ["ALIAS ls=ls", "plain text", "data0", "bash"] },
+  { id: "941200", matches: ["<vmlframe src=x>", "<:VMLFRAME   SRC =x>"], misses: ["plain text", "<iframe src=x>"] },
+  { id: "941260", matches: ["<META charset=utf-8>", "<meta/ charset =utf-8>"], misses: ["plain text", "<title>charset=utf-8</title>"] },
+  { id: "942160", matches: ["sleep(5)", "BENCHMARK(1,2)"], misses: ["sleep", "benchmark(1)"] },
+]) {
+  const statement = bundle.ast.find((entry) => entry.args?.[2]?.includes(`id:${id},`));
+  assert.ok(statement, `full CRS rule ${id} must be present in the verification corpus`);
+  const source = statement.args[1].slice(4);
+  const regex = regexBackend.compile(source);
+  const fast = compileFastRegex(source);
+  assert.ok(fast, `rule ${id} must have a conservative prefilter`);
+  assert.ok(fast.requiredLiterals?.length || fast.requiredLiteralGroups?.length, `rule ${id} must derive required literal witnesses`);
+  if (id === "932175") {
+    const groups = fast.requiredLiteralGroups ?? [];
+    assert.ok(groups.length >= 6, "rule 932175 should retain each independent mandatory literal group");
+    for (const token of ["a", "l", "i", "s", "="])
+      assert.ok(groups.some((group) => group.includes(token)), `rule 932175 lost mandatory literal ${token}`);
+  }
+  for (const value of [...corpus, ...matches, ...misses]) {
+    const actual = regex.test(value);
+    if (fast.test(value) === false)
+      assert.equal(actual, false, `rule ${id} scoped-flag prefilter hid a match for ${JSON.stringify(value.slice(0, 80))}`);
+  }
+  for (const value of matches) {
+    assert.equal(regex.test(value), true, `rule ${id} scoped-flag positive sample must match`);
+    assert.notEqual(fast.test(value), false, `rule ${id} scoped-flag prefilter hid a positive sample`);
+  }
+  regex.destroy?.();
+  targetedRulesVerified++;
+}
+
 for (const { source, matches, nonMatches } of [
   {
     source: String.raw`(?i)^\|(?<capture>abc)`,
@@ -129,4 +162,4 @@ assert.equal(
 const unsupportedClass = compileFastRegex("(?i)^[[:alpha:]foo]bar$");
 assert.equal(unsupportedClass, undefined, "ambiguous POSIX classes must fail open to PCRE2");
 regexBackend.reset?.();
-console.log(JSON.stringify({ patterns: patterns.length, candidatesPerPattern: corpus.size, updatedTextVariants: true, genericWitnessVerified }));
+console.log(JSON.stringify({ patterns: patterns.length, candidatesPerPattern: corpus.size, updatedTextVariants: true, genericWitnessVerified, targetedRulesVerified }));

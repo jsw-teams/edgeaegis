@@ -1,8 +1,11 @@
 import { asciiLower } from "./bytes.js";
 export function compileFastRegex(source, phraseFiles) {
+    const scoped = unwrapWholePatternFlags(source);
+    const scopedFlags = scoped ? /^\(\?([is]+):/.exec(source)?.[1] : undefined;
+    const prefilterSource = scoped && scopedFlags ? `(?${scopedFlags})${scoped.pattern}` : source;
     const native = compileNativeFastRegex(source, phraseFiles);
     if (native) {
-        const literal = compileRequiredLiteralPrefilter(source) ?? compilePrefixLiteralPrefilter(source);
+        const literal = compileRequiredLiteralPrefilter(prefilterSource) ?? compilePrefixLiteralPrefilter(prefilterSource);
         if (!literal)
             return native;
         const fastRegex = {
@@ -27,7 +30,7 @@ export function compileFastRegex(source, phraseFiles) {
         };
         return fastRegex;
     }
-    return compileRequiredLiteralPrefilter(source) ?? compilePrefixLiteralPrefilter(source);
+    return compileRequiredLiteralPrefilter(prefilterSource) ?? compilePrefixLiteralPrefilter(prefilterSource);
 }
 /** Derive a necessary literal witness from ordinary regex structure; unknown syntax fails open. */
 function compileRequiredLiteralPrefilter(source) {
@@ -535,10 +538,25 @@ function compileRequiredLiteralPrefilter(source) {
         (!tokens?.length && !groups?.length) ||
         (tokens?.length ?? 0) > 2_048)
         return undefined;
-    const selectedGroup = bestRequiredGroup(groups);
-    const searchTerms = [...new Set([...(tokens ?? []), ...(selectedGroup ?? [])])]
+    const rankedGroups = [...(groups ?? [])].sort((left, right) => {
+        const leftScore = Math.min(...left.map((item) => item.length)) * 1024 - left.length;
+        const rightScore = Math.min(...right.map((item) => item.length)) * 1024 - right.length;
+        return rightScore - leftScore;
+    });
+    const selectedGroups = rankedGroups.length ? [rankedGroups[0]] : [];
+    for (const group of rankedGroups.slice(1)) {
+        if (selectedGroups.length >= 8 ||
+            group.length > 64 ||
+            group.some((term) => term.length > 128))
+            continue;
+        selectedGroups.push(group);
+    }
+    const selectedTerms = selectedGroups.flat();
+    const searchTerms = [...new Set([...(tokens ?? []), ...selectedTerms])]
         .map((token) => (caseless ? token.toLowerCase() : token));
-    const searchGroups = selectedGroup ? [[...new Set(selectedGroup.map((token) => caseless ? token.toLowerCase() : token))]] : undefined;
+    const searchGroups = selectedGroups.length
+        ? selectedGroups.map((group) => [...new Set(group.map((token) => caseless ? token.toLowerCase() : token))])
+        : undefined;
     const alternatives = searchTerms
         .map(escapeRegexLiteral)
         .join("|");
@@ -1616,12 +1634,11 @@ function isEmptyAnchoredPrefix(branch) {
     return true;
 }
 function unwrapWholePatternFlags(source) {
-    if (!source.startsWith("(?i:") && !source.startsWith("(?s:"))
+    const scoped = /^\(\?([is]+):/.exec(source);
+    if (!scoped)
         return undefined;
-    const colon = source.indexOf(":");
-    const flags = source.slice(2, colon);
-    if (!/^[is]+$/.test(flags))
-        return undefined;
+    const flags = scoped[1];
+    const colon = scoped[0].length - 1;
     let depth = 1;
     let inClass = false;
     for (let i = colon + 1; i < source.length; i++) {

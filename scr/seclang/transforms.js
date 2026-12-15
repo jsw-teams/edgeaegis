@@ -33,6 +33,8 @@ export function urlDecode(value, unicode = false, mapping = defaultUnicodeMap) {
     });
 }
 function normalizePath(value) {
+    if (!value.includes("/"))
+        return value;
     const leading = value.startsWith("/");
     const trailing = value.endsWith("/") || value.endsWith("/.") || value.endsWith("/..");
     const parts = [];
@@ -138,8 +140,16 @@ export const transformations = {
         : s,
     normalizepath: normalizePath,
     normalisepath: normalizePath,
-    normalizepathwin: (s) => normalizePath(s.includes("\\") ? s.replace(/\\/g, "/") : s),
-    normalisepathwin: (s) => normalizePath(s.includes("\\") ? s.replace(/\\/g, "/") : s),
+    normalizepathwin: (s) => {
+        if (!s.includes("/") && !s.includes("\\"))
+            return s;
+        return normalizePath(s.includes("\\") ? s.replace(/\\/g, "/") : s);
+    },
+    normalisepathwin: (s) => {
+        if (!s.includes("/") && !s.includes("\\"))
+            return s;
+        return normalizePath(s.includes("\\") ? s.replace(/\\/g, "/") : s);
+    },
     cmdline: (s) => {
         if (!/[\\"'^,;\t\n\v\f\r ]/.test(s))
             return asciiLower(s);

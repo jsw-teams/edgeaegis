@@ -916,12 +916,25 @@ export function compileSecLang(source, { phraseFiles = {}, strict = false, lazyR
 const TRANSFORM_CACHE_MAX_ENTRIES = 8192;
 const TRANSFORM_CACHE_MAX_CHARACTERS = 4 * 1024 * 1024;
 function transformed(value, transforms, context, cache, cacheKey) {
-    const input = String(value);
+    const input = value;
     if (input.length > 2 * 1024 * 1024 || !cache)
         return transform(input, transforms, context.program.unicodeMap);
-    const apply = (source, pipeline) => pipeline.length === 1 && pipeline[0] === "utf8tounicode" && cachedAscii(source, context)
-        ? source
-        : transform(source, pipeline, context.program.unicodeMap);
+    const apply = (source, pipeline) => {
+        if (pipeline.length !== 1)
+            return transform(source, pipeline, context.program.unicodeMap);
+        const name = pipeline[0];
+        if (name === "utf8tounicode" && cachedAscii(source, context))
+            return source;
+        if (name === "urldecodeuni")
+            return transform(source, pipeline, context.program.unicodeMap);
+        const fn = transformations[name];
+        if (!fn)
+            throw new Error(`Unsupported SecLang transformation: ${name}`);
+        const result = fn(source);
+        if (result.length > 2 * 1024 * 1024)
+            throw new Error("Transformed input exceeds policy size limit");
+        return result;
+    };
     const key = cacheKey ?? transforms.join("\0");
     const cached = cache.values.get(input)?.get(key);
     if (cached !== undefined)
@@ -943,7 +956,7 @@ function transformed(value, transforms, context, cache, cacheKey) {
     }
     let result = input;
     for (const name of transforms) {
-        const stepKey = `\u0001${name}`;
+        const stepKey = name;
         const stepCached = cache.values.get(result)?.get(stepKey);
         if (stepCached !== undefined) {
             result = stepCached;
@@ -1612,6 +1625,22 @@ function getValues(selectors, request, tx, phase, context) {
         selectedCache.set(selectedCacheKey, selected);
     return selected;
 }
+function uniqueSourceValues(source, context) {
+    const cache = context.executionCache?.uniqueSourceValues;
+    const cached = cache?.get(source);
+    if (cached)
+        return cached;
+    const unique = [];
+    const seen = new Set();
+    for (const [, value] of source) {
+        if (seen.has(value))
+            continue;
+        seen.add(value);
+        unique.push(value);
+    }
+    cache?.set(source, unique);
+    return unique;
+}
 function integer(value) {
     const input = String(value);
     let index = 0;
@@ -1947,19 +1976,40 @@ function match(step, request, tx, phase, context, transformCache) {
         return result;
     };
     if (!isMulti && source.length >= 8 && evaluate.cacheableResult) {
-        const values = new Array(source.length);
         const results = new Map();
-        for (let index = 0; index < source.length; index++) {
-            const raw = source[index][1];
-            const value = hasTransforms ? transformValue(raw) : raw;
-            values[index] = value;
-            if (!results.has(value))
-                results.set(value, evaluate.testStatic(value, tx, context));
+        const stableRawValues = cacheableSelectorLists.has(step.selectors) && !context.excludedTargets?.length
+            ? uniqueSourceValues(source, context)
+            : undefined;
+        let hasStaticEffects = false;
+        if (stableRawValues) {
+            for (const raw of stableRawValues) {
+                const value = hasTransforms ? transformValue(raw) : raw;
+                if (!results.has(value)) {
+                    const result = evaluate.testStatic(value, tx, context);
+                    results.set(value, result);
+                    if (result.matched || result.groups?.length || result.capture !== undefined)
+                        hasStaticEffects = true;
+                }
+            }
         }
-        for (let index = 0; index < source.length; index++) {
-            const result = results.get(values[index]);
+        else {
+            for (const [, raw] of source) {
+                const value = hasTransforms ? transformValue(raw) : raw;
+                if (!results.has(value)) {
+                    const result = evaluate.testStatic(value, tx, context);
+                    results.set(value, result);
+                    if (result.matched || result.groups?.length || result.capture !== undefined)
+                        hasStaticEffects = true;
+                }
+            }
+        }
+        if (!hasStaticEffects)
+            return false;
+        for (const [name, raw] of source) {
+            const value = hasTransforms ? transformValue(raw) : raw;
+            const result = results.get(value);
             if (result.matched || result.groups?.length || result.capture !== undefined)
-                evaluate.applyStaticResult(source[index][0], values[index], tx, context, result);
+                evaluate.applyStaticResult(name, value, tx, context, result);
             if (result.matched)
                 matched = true;
         }
@@ -2300,6 +2350,7 @@ export function executeSecLang(program, request, { tx: inputTx = {}, phases = [1
         detectorValueCharacters: { sqli: 0, xss: 0 },
         unixShellSyntax: new Map(),
         selectedValues: new Map(),
+        uniqueSourceValues: new WeakMap(),
         txValues: new Map(),
     };
     const transformCache = { values: new Map(), entries: 0, characters: 0 };

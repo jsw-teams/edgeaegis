@@ -36,6 +36,7 @@ export function urlDecode(value: string, unicode = false, mapping = defaultUnico
 }
 
 function normalizePath(value: string): string {
+  if (!value.includes("/")) return value;
   const leading = value.startsWith("/");
   const trailing = value.endsWith("/") || value.endsWith("/.") || value.endsWith("/..");
   const parts: string[] = [];
@@ -155,8 +156,14 @@ export const transformations: Record<string, (value: string) => string> = {
       : s,
   normalizepath: normalizePath,
   normalisepath: normalizePath,
-  normalizepathwin: (s) => normalizePath(s.includes("\\") ? s.replace(/\\/g, "/") : s),
-  normalisepathwin: (s) => normalizePath(s.includes("\\") ? s.replace(/\\/g, "/") : s),
+  normalizepathwin: (s) => {
+    if (!s.includes("/") && !s.includes("\\")) return s;
+    return normalizePath(s.includes("\\") ? s.replace(/\\/g, "/") : s);
+  },
+  normalisepathwin: (s) => {
+    if (!s.includes("/") && !s.includes("\\")) return s;
+    return normalizePath(s.includes("\\") ? s.replace(/\\/g, "/") : s);
+  },
   cmdline: (s) => {
     if (!/[\\"'^,;\t\n\v\f\r ]/.test(s)) return asciiLower(s);
     return s
