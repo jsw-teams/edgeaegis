@@ -87,13 +87,19 @@ export function createRequiredLiteralMatcher(fastRegexes) {
     outputOffsets[nodes.length] = outputIds.length;
     const outputs = Uint32Array.from(outputIds);
     const wordCount = Math.ceil(termIds.size / 32);
-    const outputSeen = new Uint8Array(nodes.length);
+    const outputSeen = new Uint32Array(nodes.length);
+    let scanGeneration = 0;
     return {
         termCount: termIds.size,
         stateCount: nodes.length,
         scan(value) {
             const hits = new Uint32Array(wordCount);
-            outputSeen.fill(0);
+            scanGeneration = (scanGeneration + 1) >>> 0;
+            if (scanGeneration === 0) {
+                outputSeen.fill(0);
+                scanGeneration = 1;
+            }
+            const generation = scanGeneration;
             let state = 0;
             for (let index = 0; index < value.length; index++) {
                 let code = value.charCodeAt(index);
@@ -102,13 +108,13 @@ export function createRequiredLiteralMatcher(fastRegexes) {
                 if (code >= 0x41 && code <= 0x5a)
                     code += 0x20;
                 state = transitions[state * 128 + code];
-                if (!outputSeen[state]) {
+                if (outputSeen[state] !== generation) {
                     for (let output = outputOffsets[state]; output < outputOffsets[state + 1]; output++) {
                         const id = outputs[output];
                         const word = id >>> 5;
                         hits[word] = hits[word] | (1 << (id & 31));
                     }
-                    outputSeen[state] = 1;
+                    outputSeen[state] = generation;
                 }
             }
             return { ascii: true, hits };

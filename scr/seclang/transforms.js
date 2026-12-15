@@ -50,14 +50,7 @@ function normalizePath(value) {
 }
 export const transformations = {
     none: (s) => s,
-    lowercase: (s) => {
-        for (let i = 0; i < s.length; i++) {
-            const c = s.charCodeAt(i);
-            if (c >= 65 && c <= 90)
-                return s.replace(/[A-Z]+/g, (part) => part.toLowerCase());
-        }
-        return s;
-    },
+    lowercase: (s) => asciiLower(s),
     uppercase: (s) => {
         for (let i = 0; i < s.length; i++) {
             const c = s.charCodeAt(i);
