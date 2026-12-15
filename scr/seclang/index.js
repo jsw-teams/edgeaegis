@@ -2005,7 +2005,7 @@ function controls(actions, _program, _tx, context) {
             context.responseBodyAccess = value === "On";
     }
 }
-export function executeSecLang(program, request, { tx: inputTx = {}, phases = [1, 2], anomalyThreshold, shouldSkip, requestBodyAccess, transaction, } = {}) {
+export function executeSecLang(program, request, { tx: inputTx = {}, phases = [1, 2], anomalyThreshold, shouldSkip, requestBodyAccess, captureDiagnostics = true, transaction, } = {}) {
     if (program.disposed)
         throw new Error("Cannot execute a disposed SecLang program");
     if (program.unsupported.length)
@@ -2023,8 +2023,10 @@ export function executeSecLang(program, request, { tx: inputTx = {}, phases = [1
             asciiLower(utf8Bytes(k)),
             typeof v === "string" ? utf8Bytes(v) : v,
         ]));
+    // Rule IDs are part of the inspection result, even when expensive event
+    // diagnostics are disabled for the internal CRS hot path.
     const matched = [];
-    const events = [];
+    const events = captureDiagnostics ? [] : undefined;
     const context = transaction ?? {
         tx,
         matchedVars: [],
@@ -2151,19 +2153,21 @@ export function executeSecLang(program, request, { tx: inputTx = {}, phases = [1
                 if (!allMatched)
                     continue;
                 matched.push(rule.actions.id);
-                const message = macro(utf8Bytes(rule.actions.message ?? ""), tx, context);
-                const logdata = macro(rule.actions.logdata ?? "", tx, context);
-                events.push({
-                    id: rule.actions.id,
-                    phase,
-                    log: rule.actions.log,
-                    audit: rule.actions.audit && context.auditEngine !== "Off",
-                    message: message.slice(0, 4096),
-                    logdata: logdata.slice(0, 4096),
-                    truncated: message.length > 4096 || logdata.length > 4096,
-                    severity: rule.actions.severity,
-                    tags: rule.actions.tags,
-                });
+                if (events) {
+                    const message = macro(utf8Bytes(rule.actions.message ?? ""), tx, context);
+                    const logdata = macro(rule.actions.logdata ?? "", tx, context);
+                    events.push({
+                        id: rule.actions.id,
+                        phase,
+                        log: rule.actions.log,
+                        audit: rule.actions.audit && context.auditEngine !== "Off",
+                        message: message.slice(0, 4096),
+                        logdata: logdata.slice(0, 4096),
+                        truncated: message.length > 4096 || logdata.length > 4096,
+                        severity: rule.actions.severity,
+                        tags: rule.actions.tags,
+                    });
+                }
                 current = rule;
                 while (current) {
                     controls(current.actions, program, tx, context);
@@ -2182,28 +2186,38 @@ export function executeSecLang(program, request, { tx: inputTx = {}, phases = [1
                     break;
             }
         }
-        if (context.auditEngine === "Off")
+        if (events && context.auditEngine === "Off")
             for (const event of events)
                 event.audit = false;
-        const score = Number(tx.get(phases.some((phase) => phase >= 3)
-            ? "blocking_outbound_anomaly_score"
-            : "blocking_inbound_anomaly_score") ??
-            tx.get("inbound_anomaly_score") ??
-            tx.get("anomaly_score") ??
-            0);
+        const score = captureDiagnostics || anomalyThreshold !== undefined
+            ? Number(tx.get(phases.some((phase) => phase >= 3)
+                ? "blocking_outbound_anomaly_score"
+                : "blocking_inbound_anomaly_score") ??
+                tx.get("inbound_anomaly_score") ??
+                tx.get("anomaly_score") ??
+                0)
+            : undefined;
         if (context.engine !== "DetectionOnly" &&
             anomalyThreshold !== undefined &&
             score >= anomalyThreshold)
             blocked = true;
-        const result = {
-            blocked,
-            status: blocked ? status : 200,
-            matched,
-            events,
-            score,
-            tx: Object.fromEntries(tx),
-            transaction: context,
-        };
+        const result = captureDiagnostics
+            ? {
+                blocked,
+                status: blocked ? status : 200,
+                matched,
+                events,
+                score,
+                tx: Object.fromEntries(tx),
+                transaction: context,
+            }
+            : {
+                blocked,
+                status: blocked ? status : 200,
+                matched,
+                ...(score === undefined ? {} : { score }),
+                transaction: context,
+            };
         return result;
     }
     finally {

@@ -1,4 +1,4 @@
-import { compileSecLang, executeSecLang } from "../scr/seclang/index.js";
+import { compileSecLang, executeSecLang as executeSecLangWithDiagnostics } from "../scr/seclang/index.js";
 import { parseSecLangSyntax } from "../scr/seclang/syntax.js";
 import { createInjectionDetectors } from "../scr/seclang/libinjection.js";
 import { createPCRE2Backend } from "../scr/seclang/pcre2.js";
@@ -13,6 +13,13 @@ const BINARY_APPLICATION_TYPES = new Set([
   "application/ogg", "application/mp4", "application/protobuf", "application/x-protobuf",
   "application/x-tar", "application/epub+zip"
 ]);
+
+function executeSecLang(program, request, options = {}) {
+  return executeSecLangWithDiagnostics(program, request, {
+    ...options,
+    captureDiagnostics: false,
+  });
+}
 
 function isBinaryResponse(response) {
   const contentType = (response.headers.get("content-type") || "").split(";", 1)[0].trim().toLowerCase();
