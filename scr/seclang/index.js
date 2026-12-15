@@ -16,6 +16,7 @@ import { transform, transformations } from "./transforms.js";
 import { defaultUnicodeMap, parseUnicodeMap } from "./unicode.js";
 const utf8Encoder = new TextEncoder();
 const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true });
+const plainWordRegex = /^[0-9A-Za-z_]*$/;
 function parseIdRange(range) {
     const dash = range.indexOf("-");
     if (dash < 0) {
@@ -1100,7 +1101,18 @@ function cachedDetector(value, kind, context, detect) {
         return detect(value);
     if (cache.has(value))
         return cache.get(value);
-    const result = detect(value);
+    let plainWord = executionCache.plainWordValues.get(value);
+    if (plainWord === undefined) {
+        plainWord = plainWordRegex.test(value);
+        if (executionCache.plainWordValues.size < 512 &&
+            executionCache.plainWordCharacters + value.length <= 4 * 1024 * 1024) {
+            executionCache.plainWordValues.set(value, plainWord);
+            executionCache.plainWordCharacters += value.length;
+        }
+    }
+    const result = plainWord
+        ? kind === "sqli" ? { matched: false, fingerprint: "" } : false
+        : detect(value);
     if (cache.size < 512 &&
         executionCache.detectorValueCharacters[kind] + value.length <= 4 * 1024 * 1024) {
         cache.set(value, result);
@@ -2015,6 +2027,32 @@ function match(step, request, tx, phase, context, transformCache) {
         }
         return matched;
     }
+    if (isMulti && source.length >= 8 && evaluate.cacheableResult) {
+        const results = new Map();
+        const applyCachedResult = (name, value) => {
+            let result = results.get(value);
+            if (!result) {
+                result = evaluate.testStatic(value, tx, context);
+                results.set(value, result);
+            }
+            if (result.matched || result.groups?.length || result.capture !== undefined)
+                evaluate.applyStaticResult(name, value, tx, context, result);
+            if (result.matched)
+                matched = true;
+        };
+        for (const [name, raw] of source) {
+            let value = raw;
+            applyCachedResult(name, value);
+            for (let t = 0; t < transforms.length; t++) {
+                const next = transformed(value, [transforms[t]], context, transformCache, transforms[t]);
+                if (next !== value) {
+                    value = next;
+                    applyCachedResult(name, value);
+                }
+            }
+        }
+        return matched;
+    }
     for (let s = 0; s < source.length; s++) {
         const [name, raw] = source[s];
         if (!isMulti) {
@@ -2348,6 +2386,8 @@ export function executeSecLang(program, request, { tx: inputTx = {}, phases = [1
         requiredLiteralCharacters: 0,
         detectorResults: { sqli: new Map(), xss: new Map() },
         detectorValueCharacters: { sqli: 0, xss: 0 },
+        plainWordValues: new Map(),
+        plainWordCharacters: 0,
         unixShellSyntax: new Map(),
         selectedValues: new Map(),
         uniqueSourceValues: new WeakMap(),

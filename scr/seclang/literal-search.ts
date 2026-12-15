@@ -122,19 +122,60 @@ export function createRequiredLiteralMatcher(
       }
       const generation = scanGeneration;
       let state = 0;
-      for (let index = 0; index < value.length; index++) {
-        let code = value.charCodeAt(index);
-        if (code > 0x7f) return { ascii: false };
-        if (code >= 0x41 && code <= 0x5a) code += 0x20;
-        state = transitions[state * 128 + code]!;
-        if (outputSeen[state] !== generation) {
-          for (let output = outputOffsets[state]!; output < outputOffsets[state + 1]!; output++) {
-            const id = outputs[output]!;
-            const word = id >>> 5;
-            hits[word] = hits[word]! | (1 << (id & 31));
-          }
-          outputSeen[state] = generation;
+      const record = (nextState: number) => {
+        if (outputSeen[nextState] === generation) return;
+        for (
+          let output = outputOffsets[nextState]!;
+          output < outputOffsets[nextState + 1]!;
+          output++
+        ) {
+          const id = outputs[output]!;
+          const word = id >>> 5;
+          hits[word] = hits[word]! | (1 << (id & 31));
         }
+        outputSeen[nextState] = generation;
+      };
+      const advanceRepeated = (code: number, count: number) => {
+        const seen = new Map<number, number>([[state, 0]]);
+        let consumed = 0;
+        while (consumed < count) {
+          state = transitions[state * 128 + code]!;
+          consumed++;
+          record(state);
+          const previous = seen.get(state);
+          if (previous !== undefined) {
+            const cycleLength = consumed - previous;
+            consumed += Math.floor((count - consumed) / cycleLength) * cycleLength;
+          } else {
+            seen.set(state, consumed);
+          }
+        }
+      };
+      let index = 0;
+      let rawCode = value.length ? value.charCodeAt(0) : 0;
+      while (index < value.length) {
+        if (rawCode > 0x7f) return { ascii: false };
+        let code = rawCode;
+        if (code >= 0x41 && code <= 0x5a) code += 0x20;
+        let runEnd = index + 1;
+        let nextRawCode = runEnd < value.length ? value.charCodeAt(runEnd) : -1;
+        while (nextRawCode === rawCode) {
+          runEnd++;
+          nextRawCode = runEnd < value.length ? value.charCodeAt(runEnd) : -1;
+        }
+        const runLength = runEnd - index;
+        if (runLength >= 32) {
+          advanceRepeated(code, runLength);
+          index = runEnd;
+          rawCode = nextRawCode;
+          continue;
+        }
+        for (let count = 0; count < runLength; count++) {
+          state = transitions[state * 128 + code]!;
+          record(state);
+        }
+        index = runEnd;
+        rawCode = nextRawCode;
       }
       return { ascii: true, hits };
     },

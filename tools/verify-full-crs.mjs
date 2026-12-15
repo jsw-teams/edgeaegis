@@ -445,6 +445,83 @@ export async function verifyFullCrs(bundle) {
     } finally {
       captureProgram.dispose();
     }
+    const multiMatchCaptureProgram = compileSecLang(
+      `SecRule ARGS "@rx ^(token)([0-9]+)$" "id:99001003,phase:2,pass,multiMatch,capture,t:lowercase,setvar:tx.capture_hits=+1,setvar:'tx.last_capture=%{tx.2}'"`,
+      { strict: true, ...(await loadSecLangBackends()) },
+    );
+    try {
+      const multiMatchCaptureBody = "a=TOKEN1&b=token1&c=token2&d=TOKEN2&e=miss&f=MISS&g=token2&h=token1";
+      const multiMatchCaptureResult = executeSecLang(multiMatchCaptureProgram, {
+        ...request("/upload"),
+        method: "POST",
+        headers: { host: "example.test", "content-type": "application/x-www-form-urlencoded" },
+        bodyText: multiMatchCaptureBody,
+        bodyBytes: new TextEncoder().encode(multiMatchCaptureBody),
+      });
+      assert.equal(multiMatchCaptureResult.tx.capture_hits, 6, "multiMatch capture effects must replay for every matching field");
+      assert.equal(multiMatchCaptureResult.tx.last_capture, "1", "multiMatch captures must retain field order");
+      assert.equal(multiMatchCaptureResult.tx["0"], "token1", "multiMatch capture group 0 must reflect the final match");
+      assert.equal(multiMatchCaptureResult.tx["1"], "token", "multiMatch capture group 1 must stay available");
+      assert.equal(multiMatchCaptureResult.tx["2"], "1", "multiMatch capture group 2 must reflect the final match");
+      assert.equal(multiMatchCaptureResult.transaction.matchedVars.length, 6, "multiMatch captures must retain every matching variable");
+    } finally {
+      multiMatchCaptureProgram.dispose();
+    }
+    const injectionDetectorProgram = compileSecLang(
+      `SecRule ARGS "@detectSQLi" "id:99001004,phase:2,pass"\nSecRule ARGS "@detectXSS" "id:99001005,phase:2,pass"`,
+      { strict: true, ...(await loadSecLangBackends()) },
+    );
+    try {
+      const { detectors } = await loadSecLangBackends();
+      const plainWords = ["login", "select", "unionselect", "sleep", "onerror", "script", "admin123", "__proto__", "a".repeat(65536)];
+      for (const value of plainWords) {
+        assert.equal(detectors.sqli(value).matched, false, `Reference SQLi detector matched plain word ${value.slice(0, 32)}`);
+        assert.equal(detectors.xss(value), false, `Reference XSS detector matched plain word ${value.slice(0, 32)}`);
+        const body = `q=${value}`;
+        const result = executeSecLang(injectionDetectorProgram, {
+          ...request("/upload"),
+          method: "POST",
+          headers: { host: "example.test", "content-type": "application/x-www-form-urlencoded" },
+          bodyText: body,
+          bodyBytes: new TextEncoder().encode(body),
+        });
+        assert.equal(result.matched.includes("99001004"), false, `Plain word unexpectedly matched SQLi: ${value}`);
+        assert.equal(result.matched.includes("99001005"), false, `Plain word unexpectedly matched XSS: ${value}`);
+      }
+      assert.equal(detectors.sqli("1' OR '1'='1").matched, true, "Reference SQLi detector must recognize a known attack");
+      assert.equal(detectors.xss("<script>alert(1)</script>"), true, "Reference XSS detector must recognize a known attack");
+      const attack = "sqli=1' OR '1'='1&xss=<script>alert(1)</script>";
+      const attackResult = executeSecLang(injectionDetectorProgram, {
+        ...request("/upload"),
+        method: "POST",
+        headers: { host: "example.test", "content-type": "application/x-www-form-urlencoded" },
+        bodyText: attack,
+        bodyBytes: new TextEncoder().encode(attack),
+      });
+      assert.ok(attackResult.matched.includes("99001004"), "SQLi detection must remain active for punctuation-bearing attacks");
+      assert.ok(attackResult.matched.includes("99001005"), "XSS detection must remain active for markup attacks");
+    } finally {
+      injectionDetectorProgram.dispose();
+    }
+    const repeatedPrefilterProgram = compileSecLang(
+      'SecRule ARGS "@rx aaaaaab" "id:99001006,phase:2,pass"',
+      { strict: true, ...(await loadSecLangBackends()) },
+    );
+    try {
+      for (const [suffix, expected] of [["", false], ["b", true]]) {
+        const body = `q=${"a".repeat(65536)}${suffix}`;
+        const result = executeSecLang(repeatedPrefilterProgram, {
+          ...request("/upload"),
+          method: "POST",
+          headers: { host: "example.test", "content-type": "application/x-www-form-urlencoded" },
+          bodyText: body,
+          bodyBytes: new TextEncoder().encode(body),
+        });
+        assert.equal(result.matched.includes("99001006"), expected, "Repeated-byte prefiltering must preserve exact regex results");
+      }
+    } finally {
+      repeatedPrefilterProgram.dispose();
+    }
     return {
       sourceRules: compiled.sourceRules,
       executableSteps: steps,
