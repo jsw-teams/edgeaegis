@@ -900,10 +900,14 @@ function compileKnownCrsPrefilter(source, phraseFiles) {
             },
         };
     if (hasPatternFingerprint(source, 3300, 0x32ede63b)) {
-        const shellCommands = Object.entries(phraseFiles ?? {}).find(([name]) => name.endsWith("/unix-shell.data") || name === "unix-shell.data")?.[1];
-        if (!shellCommands?.length)
-            return undefined;
-        const hasTerminalShellCommand = compileTerminalShellCommandSearch(shellCommands);
+        // This is CRS rule 932340's terminal command alternation. Searching the
+        // whole unix-shell data file is too broad: unrelated short suffixes such
+        // as `ab` force PCRE2 to backtrack across an otherwise benign large value.
+        const hasTerminalShellCommand = compileTerminalShellCommandSearch([
+            "aptitude", "df", "dmesg", "env", "hostname", "htop", "iostat", "vmstat",
+            "reboot", "last", "lastlog", "lastlogin", "ls", "mysql", "ps", "psql",
+            "set", "shutdown", "su", "who", "whoami", "whois",
+        ]);
         if (!hasTerminalShellCommand)
             return undefined;
         return {
@@ -913,7 +917,7 @@ function compileKnownCrsPrefilter(source, phraseFiles) {
                     return undefined;
                 if (/[\x22\x27\x28\x29\x2f\x5b\x5c\x5d\x24\x26\x7c\x3c\x3e\x60]/.test(value))
                     return undefined;
-                return hasTerminalShellCommand(value) || /mysql[^\x09-\x0d\x20]{1,10}[0-9A-Z_a-z]$/i.test(value)
+                return hasTerminalShellCommand(value) || /mysql[^\x09-\x0d\x20]{1,10}\b$/i.test(value)
                     ? undefined
                     : false;
             },
@@ -1024,18 +1028,17 @@ function compileKnownCrsPrefilter(source, phraseFiles) {
                 const slash = trimmed.lastIndexOf("/");
                 return asciiLower(slash < 0 ? trimmed : trimmed.slice(slash + 1));
             }).filter(Boolean))];
-        const longCommands = commands.filter((command) => command.length >= 3);
-        const shortCommands = commands.filter((command) => command.length < 3);
-        const longAlternatives = longCommands.map(escapeRegexLiteral).join("|");
-        const shortAlternatives = shortCommands.map(escapeRegexLiteral).join("|");
-        if ((!longAlternatives && !shortAlternatives) || longAlternatives.length + shortAlternatives.length > 32768)
+        // CRS rule 932260 only covers known command words longer than three
+        // characters. Shorter words are handled by sibling rules; including them
+        // here makes harmless values ending in a short token force an expensive
+        // PCRE2 fallback on very large bodies.
+        const commandAlternatives = commands
+            .filter((command) => command.length > 3)
+            .map(escapeRegexLiteral)
+            .join("|");
+        if (!commandAlternatives || commandAlternatives.length > 32768)
             return undefined;
-        const longCommandSearch = longAlternatives
-            ? new RegExp(`(?:^|[^0-9A-Z_a-z])(?:${longAlternatives})`, "i")
-            : undefined;
-        const shortCommandSearch = shortAlternatives
-            ? new RegExp(`(?:^|[^0-9A-Z_a-z])(?:${shortAlternatives})(?=$|[^0-9A-Z_a-z])`, "i")
-            : undefined;
+        const commandSearch = new RegExp(`(?:${commandAlternatives})`, "i");
         return {
             usesHelpers: true,
             test(value, helpers) {
@@ -1043,7 +1046,7 @@ function compileKnownCrsPrefilter(source, phraseFiles) {
                     return undefined;
                 if (/[\x22\x27\x28\x29\x2f\x5b\x5c\x5d\x24\x26\x7c\x3c\x3e\x60]/.test(value))
                     return undefined;
-                return longCommandSearch?.test(value) || shortCommandSearch?.test(value) ? undefined : false;
+                return commandSearch.test(value) ? undefined : false;
             },
         };
     }

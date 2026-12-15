@@ -77,6 +77,142 @@ export async function verifyFullCrs(bundle) {
         `${name} must reach actual CRS blocking evaluation`,
       );
     }
+    const prefixedRce = executeSecLang(compiled, request("/?cmd=foo%7C%7Cls%20-la"));
+    assert.equal(prefixedRce.blocked, true, "prefixed Unix RCE command bypassed full CRS");
+    assert.ok(prefixedRce.matched.includes("932230"), "prefixed Unix RCE must reach rule 932230");
+    const bareRceCommand = executeSecLang(compiled, request("/?cmd=busybox"));
+    assert.equal(bareRceCommand.blocked, true, "bare Unix command bypassed full CRS");
+    assert.ok(
+      bareRceCommand.matched.some((id) => ["932236", "932239", "932260", "932350"].includes(id)),
+      "bare-command RCE rules must keep evaluating without shell syntax characters",
+    );
+    let longUnixCommandRule;
+    for (const root of compiled.instructions) {
+      for (let step = root; step?.type === "rule"; step = step.next) {
+        if (step.actions.id === "932260") longUnixCommandRule = step;
+      }
+    }
+    assert.ok(longUnixCommandRule?.operator.fastRegex, "932260 must retain its conservative command prefilter");
+    assert.notEqual(
+      longUnixCommandRule.operator.fastRegex.test("busybox"),
+      false,
+      "932260 prefilter must not hide a known command longer than three characters",
+    );
+    assert.equal(
+      longUnixCommandRule.operator.regex.test("busybox"),
+      true,
+      "932260 must still match a known bare command",
+    );
+    const shortUnixCommands = bundle.files["owasp-crs/rules/unix-shell.data"]
+      .split(/\r?\n/)
+      .filter((entry) => entry && !entry.startsWith("#"))
+      .map((entry) => entry.trim().split("/").at(-1))
+      .filter((entry) => entry.length <= 3);
+    for (const command of shortUnixCommands) {
+      for (const candidate of [command, `;${command}`, ` ${command} `]) {
+        if (longUnixCommandRule.operator.fastRegex.test(candidate) !== false) continue;
+        assert.equal(
+          longUnixCommandRule.operator.regex.test(candidate),
+          false,
+          `932260 short-command prefilter hid a PCRE2 match for ${JSON.stringify(candidate)}`,
+        );
+      }
+    }
+    let terminalUnixCommandRule;
+    for (const root of compiled.instructions) {
+      for (let step = root; step?.type === "rule"; step = step.next) {
+        if (step.actions.id === "932340") terminalUnixCommandRule = step;
+      }
+    }
+    assert.ok(terminalUnixCommandRule?.operator.fastRegex, "932340 must retain its terminal-command prefilter");
+    assert.equal(
+      terminalUnixCommandRule.operator.fastRegex.test("ab"),
+      false,
+      "932340 prefilter must ignore a short suffix absent from its command alternation",
+    );
+    assert.notEqual(
+      terminalUnixCommandRule.operator.fastRegex.test(";ls"),
+      false,
+      "932340 prefilter must preserve a terminal shell command candidate",
+    );
+    assert.equal(terminalUnixCommandRule.operator.regex.test(";ls"), true, "932340 must still match a terminal shell command");
+    const maxFormBytes = 1024 * 1024;
+    const maxFormPrefix = "note=";
+    const maxFormBody = maxFormPrefix + "ab1_XYZ-".repeat(Math.ceil((maxFormBytes - maxFormPrefix.length) / 8))
+      .slice(0, maxFormBytes - maxFormPrefix.length);
+    const maxFormRequest = {
+      ...request("/upload"),
+      method: "POST",
+      headers: {
+        host: "example.test",
+        "user-agent": "Mozilla/5.0",
+        accept: "text/html",
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      bodyText: maxFormBody,
+      bodyBytes: new TextEncoder().encode(maxFormBody),
+    };
+    assert.equal(maxFormRequest.bodyBytes.length, maxFormBytes, "Large form regression sample must be 1 MiB");
+    assert.equal(
+      executeSecLang(compiled, maxFormRequest).blocked,
+      false,
+      "Large benign form must not exhaust the CRS regex backtracking limit",
+    );
+    const maxStructuredBodyBytes = 1024 * 1024 - 1;
+    const bodyEncoder = new TextEncoder();
+    const repeatSafeText = (bytes) => "ab1_XYZ-".repeat(Math.ceil(bytes / 8)).slice(0, bytes);
+    const assertLargeBodyAccepted = (contentType, text, description) => {
+      const bodyBytes = bodyEncoder.encode(text);
+      assert.equal(bodyBytes.length, maxStructuredBodyBytes, `${description} sample must be ${maxStructuredBodyBytes} bytes`);
+      const result = executeSecLang(compiled, {
+        ...request("/upload"),
+        method: "POST",
+        headers: { ...request("/upload").headers, "content-type": contentType },
+        bodyText: text,
+        bodyBytes,
+      });
+      assert.equal(result.blocked, false, `${description} must not exhaust the CRS regex backtracking limit`);
+    };
+    const longFormPrefix = "sample=sample29&data=";
+    const longFormValue = repeatSafeText(maxStructuredBodyBytes - bodyEncoder.encode(longFormPrefix).length);
+    assert.equal(longFormValue.slice(-2), "ab", "RCE prefilter regression sample must end in a short command token");
+    const longFormText = longFormPrefix + longFormValue;
+    assert.equal(
+      terminalUnixCommandRule.operator.fastRegex.test(longFormValue),
+      false,
+      "932340 must rule out a short suffix across a large benign body without invoking PCRE2",
+    );
+    assertLargeBodyAccepted("application/x-www-form-urlencoded", longFormText, "Large form with short command suffix");
+    const jsonPrefix = '{"sample":"bench","data":"';
+    const jsonSuffix = '"}';
+    assertLargeBodyAccepted(
+      "application/json",
+      jsonPrefix + repeatSafeText(maxStructuredBodyBytes - bodyEncoder.encode(jsonPrefix + jsonSuffix).length) + jsonSuffix,
+      "Large JSON body",
+    );
+    const xmlPrefix = "<root><sample>bench</sample><data>";
+    const xmlSuffix = "</data></root>";
+    assertLargeBodyAccepted(
+      "application/xml",
+      xmlPrefix + repeatSafeText(maxStructuredBodyBytes - bodyEncoder.encode(xmlPrefix + xmlSuffix).length) + xmlSuffix,
+      "Large XML body",
+    );
+    const multipartPrefix = "--bench\r\nContent-Disposition: form-data; name=\"data\"\r\n\r\n";
+    const multipartSuffix = "\r\n--bench--\r\n";
+    assertLargeBodyAccepted(
+      "multipart/form-data; boundary=bench",
+      multipartPrefix + repeatSafeText(maxStructuredBodyBytes - bodyEncoder.encode(multipartPrefix + multipartSuffix).length) + multipartSuffix,
+      "Large multipart body",
+    );
+    const fieldCount = 128;
+    const multiFormParts = Array.from({ length: fieldCount }, (_, index) => `&data${index}=`);
+    const multiFormPrefix = `sample=bench${multiFormParts.join("")}`;
+    const multiFormFillerBytes = maxStructuredBodyBytes - bodyEncoder.encode(multiFormPrefix).length;
+    const multiFormLengths = Array(fieldCount).fill(Math.floor(multiFormFillerBytes / fieldCount));
+    for (let i = 0; i < multiFormFillerBytes % fieldCount; i++) multiFormLengths[i]++;
+    let multiFormText = "sample=bench";
+    for (let i = 0; i < fieldCount; i++) multiFormText += `&data${i}=${repeatSafeText(multiFormLengths[i])}`;
+    assertLargeBodyAccepted("application/x-www-form-urlencoded", multiFormText, "Large multi-field form");
     const incoming = executeSecLang(compiled, request("/"));
     const leak = executeSecLang(
       compiled,

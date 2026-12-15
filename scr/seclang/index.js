@@ -125,6 +125,9 @@ const OPERATOR_NAMES = new Set([
 ]);
 const TRANSFORM_NAMES = new Set(Object.keys(transformations));
 const REGEX_META = new Set(["\\", "^", "$", ".", "*", "+", "?", "(", ")", "[", "]", "{", "}", "|"]);
+// These rules require shell syntax before a command. Keep the bare-command
+// siblings on their normal path so values such as "busybox" still match.
+const UNIX_RCE_PREFIX_RULE_IDS = new Set(["932230", "932235"]);
 const MUTABLE_SELECTOR_COLLECTIONS = new Set([
     "TX",
     "IP",
@@ -1340,6 +1343,51 @@ function selectorKeyMatches(selector, key, context) {
     selector.foldedKey ??= asciiLower(utf8Bytes(selector.key));
     return asciiLower(key) === selector.foldedKey;
 }
+function hasRcePrefixDelimiter(value, context) {
+    const cache = context?.executionCache?.unixShellSyntax;
+    if (cache?.has(value))
+        return cache.get(value);
+    let found = false;
+    for (let i = 0; i < value.length; i++) {
+        const code = value.charCodeAt(i);
+        if (code <= 0x20 ||
+            code === 0x21 || // !
+            code === 0x22 || // "
+            code === 0x23 || // #
+            code === 0x24 || // $
+            code === 0x26 || // &
+            code === 0x27 || // '
+            code === 0x28 || // (
+            code === 0x29 || // )
+            code === 0x2c || // ,
+            code === 0x2e || // .
+            code === 0x2f || // /
+            code === 0x3a || // :
+            code === 0x3b || // ;
+            code === 0x3c || // <
+            code === 0x3d || // =
+            code === 0x3e || // >
+            code === 0x40 || // @
+            code === 0x5b || // [
+            code === 0x5c || // \\
+            code === 0x5d || // ]
+            code === 0x5e || // ^
+            code === 0x60 || // `
+            code === 0x7b || // {
+            code === 0x7c || // |
+            code === 0x7d // }
+        ) {
+            found = true;
+            break;
+        }
+    }
+    if (cache && value.length <= 2 * 1024 * 1024) {
+        if (cache.size >= 16)
+            cache.delete(cache.keys().next().value);
+        cache.set(value, found);
+    }
+    return found;
+}
 function regexTest(regex, value, context, pattern, fastRegex) {
     const executionCache = context?.executionCache;
     const results = executionCache?.regexResults;
@@ -1353,6 +1401,11 @@ function regexTest(regex, value, context, pattern, fastRegex) {
         cached.value = value;
         cached.result = result;
         return result;
+    }
+    if (UNIX_RCE_PREFIX_RULE_IDS.has(context?.rule?.id) &&
+        !hasRcePrefixDelimiter(value, context)) {
+        results?.set(regex, { value, result: false });
+        return false;
     }
     let result;
     switch (pattern) {
@@ -2059,6 +2112,7 @@ export function executeSecLang(program, request, { tx: inputTx = {}, phases = [1
         asciiValues: new Map(),
         detectorResults: { sqli: new Map(), xss: new Map() },
         detectorValueCharacters: 0,
+        unixShellSyntax: new Map(),
         selectedValues: new Map(),
         txValues: new Map(),
     };
