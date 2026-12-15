@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { loadSecLangBackends } from "../scr/seclang/node.js";
 import { compileFastRegex } from "../scr/seclang/regex-fast.js";
 
@@ -18,6 +19,7 @@ const patterns = [
 ];
 
 const { regexBackend } = await loadSecLangBackends();
+const bundle = JSON.parse(await readFile(new URL("../rules/seclang-bundle.json", import.meta.url), "utf8"));
 const corpus = new Set(patterns.flatMap(({ values }) => values));
 for (let n = 0; n < 2_000; n++) {
   let value = "";
@@ -62,6 +64,28 @@ for (const value of ["selec", "select", "selectttt", "shelf"])
 assert.notEqual(quantifierFast.test("selec"), false, "unsupported quantifier match must stay on PCRE2");
 quantifierRegex.destroy?.();
 assert.ok(genericWitnessVerified, "expected the update-safe literal witness path to run");
+
+for (const { id, matches, misses } of [
+  { id: "921200", matches: [")(a=b", ") (uid=*)"], misses: ["a".repeat(1024 * 1024), "plain text without delimiters"] },
+  { id: "921130", matches: ["http/1.1", "<html>", "<META charset=utf-8>"], misses: ["a".repeat(1024 * 1024), "plain response text"] },
+]) {
+  const statement = bundle.ast.find((entry) => entry.args?.[2]?.includes(`id:${id},`));
+  assert.ok(statement, `full CRS rule ${id} must be present in the verification corpus`);
+  const source = statement.args[1].slice(4);
+  const regex = regexBackend.compile(source);
+  const fast = compileFastRegex(source);
+  assert.ok(fast, `rule ${id} must have a conservative long-input prefilter`);
+  for (const value of [...matches, ...misses]) {
+    const actual = regex.test(value);
+    if (fast.test(value) === false)
+      assert.equal(actual, false, `rule ${id} prefilter hid a PCRE2 match for ${JSON.stringify(value.slice(0, 80))}`);
+    if (matches.includes(value)) {
+      assert.equal(actual, true, `rule ${id} positive witness stopped matching`);
+      assert.notEqual(fast.test(value), false, `rule ${id} fast path hid a positive witness`);
+    }
+  }
+  regex.destroy?.();
+}
 
 for (const { source, matches, nonMatches } of [
   {

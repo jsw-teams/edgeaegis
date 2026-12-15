@@ -9,6 +9,7 @@ import { isIpInCidr, parseCidr, parseIp } from "../../src/ip-address.js";
 import { bodyProcessor, parseBody, xmlValues } from "./body.js";
 import { asciiLower, formEntries, fromOctets, octets, utf8Bytes } from "./bytes.js";
 import { compileFastRegex, type FastRegex, type FastRegexHelpers } from "./regex-fast.js";
+import { createRequiredLiteralMatcher } from "./literal-search.js";
 import type { InjectionDetectors } from "./libinjection.js";
 import type { SecLangRegex, SecLangRegexBackend } from "./pcre2.js";
 import { createPhraseMatcher } from "./pm.js";
@@ -875,9 +876,23 @@ export function compileSecLang(
       executable.filter((item) => item.type === "marker" || item.actions.phase === phase),
     ]),
   );
+  const literalFastRegexes = [];
+  for (const root of executable) {
+    let current = root;
+    while (current?.type === "rule") {
+      if (current.operator?.fastRegex?.requiredLiterals?.length)
+        literalFastRegexes.push(current.operator.fastRegex);
+      for (const selector of current.selectors ?? [])
+        if (selector.keyFastRegex?.requiredLiterals?.length)
+          literalFastRegexes.push(selector.keyFastRegex);
+      current = current.next;
+    }
+  }
+  const requiredLiteralMatcher = createRequiredLiteralMatcher(literalFastRegexes);
   return {
     instructions: executable,
     phaseInstructions,
+    requiredLiteralMatcher,
     unsupported,
     supportedRules: instructions.filter((item) => item.type === "rule" && !item.invalid).length,
     sourceRules: statements.filter((item) => item.directive === "SecRule").length,
@@ -897,17 +912,23 @@ export function compileSecLang(
     },
   };
 }
+const TRANSFORM_CACHE_MAX_ENTRIES = 8192;
+const TRANSFORM_CACHE_MAX_CHARACTERS = 4 * 1024 * 1024;
 function transformed(value, transforms, context, cache, cacheKey) {
   const input = String(value);
-  if (input.length > 16 * 1024 || !cache)
+  if (input.length > 2 * 1024 * 1024 || !cache)
     return transform(input, transforms, context.program.unicodeMap);
+  const apply = (source, pipeline) =>
+    pipeline.length === 1 && pipeline[0] === "utf8tounicode" && cachedAscii(source, context)
+      ? source
+      : transform(source, pipeline, context.program.unicodeMap);
   const key = cacheKey ?? transforms.join("\0");
   const cached = cache.values.get(input)?.get(key);
   if (cached !== undefined) return cached;
   if (transforms.length === 1) {
-    const result = transform(input, transforms, context.program.unicodeMap);
+    const result = apply(input, transforms);
     const size = input.length + result.length;
-    if (cache.entries < 512 && cache.characters + size <= 1024 * 1024) {
+    if (cache.entries < TRANSFORM_CACHE_MAX_ENTRIES && cache.characters + size <= TRANSFORM_CACHE_MAX_CHARACTERS) {
       let pipelines = cache.values.get(input);
       if (!pipelines) {
         pipelines = new Map();
@@ -928,9 +949,9 @@ function transformed(value, transforms, context, cache, cacheKey) {
       continue;
     }
     const stepInput = result;
-    result = transform(stepInput, [name], context.program.unicodeMap);
+    result = apply(stepInput, [name]);
     const stepSize = stepInput.length + result.length;
-    if (cache.entries < 512 && cache.characters + stepSize <= 1024 * 1024) {
+    if (cache.entries < TRANSFORM_CACHE_MAX_ENTRIES && cache.characters + stepSize <= TRANSFORM_CACHE_MAX_CHARACTERS) {
       let pipelines = cache.values.get(stepInput);
       if (!pipelines) {
         pipelines = new Map();
@@ -942,7 +963,7 @@ function transformed(value, transforms, context, cache, cacheKey) {
     }
   }
   const size = input.length + result.length;
-  if (cache.entries < 512 && cache.characters + size <= 1024 * 1024) {
+  if (cache.entries < TRANSFORM_CACHE_MAX_ENTRIES && cache.characters + size <= TRANSFORM_CACHE_MAX_CHARACTERS) {
     let pipelines = cache.values.get(input);
     if (!pipelines) {
       pipelines = new Map();
@@ -957,34 +978,84 @@ function transformed(value, transforms, context, cache, cacheKey) {
 function cachedAsciiLower(value, context) {
   const executionCache = context?.executionCache;
   const cache = executionCache?.lowerValues;
-  if (!cache || value.length < 256 || value.length > 16 * 1024) return asciiLower(value);
+  if (!cache || value.length < 32) return asciiLower(value);
   const cached = cache.get(value);
   if (cached !== undefined) return cached;
   const result = asciiLower(value);
   const size = value.length + result.length;
-  if (cache.size < 16 && executionCache.lowerValueCharacters + size <= 128 * 1024) {
+  if (cache.size < 512 && executionCache.lowerValueCharacters + size <= 4 * 1024 * 1024) {
     cache.set(value, result);
     executionCache.lowerValueCharacters += size;
   }
   return result;
 }
 function cachedByteString(value, context) {
-  const cache = context?.executionCache?.byteValues;
-  if (!cache || value.length < 256 || value.length > 16 * 1024)
+  const executionCache = context?.executionCache;
+  const cache = executionCache?.byteValues;
+  if (!cache || value.length < 32)
     return !/[^\x00-\xff]/.test(value);
   if (cache.has(value)) return cache.get(value);
   const result = !/[^\x00-\xff]/.test(value);
-  if (cache.size < 16) cache.set(value, result);
+  if (cache.size < 512 && executionCache.byteValueCharacters + value.length <= 2 * 1024 * 1024) {
+    cache.set(value, result);
+    executionCache.byteValueCharacters += value.length;
+  }
   return result;
 }
 function cachedAscii(value, context) {
-  const cache = context?.executionCache?.asciiValues;
-  if (!cache || value.length < 256 || value.length > 16 * 1024)
+  const executionCache = context?.executionCache;
+  const cache = executionCache?.asciiValues;
+  if (!cache || value.length < 32)
     return !/[^\x00-\x7f]/.test(value);
   if (cache.has(value)) return cache.get(value);
   const result = !/[^\x00-\x7f]/.test(value);
-  if (cache.size < 16) cache.set(value, result);
+  if (cache.size < 512 && executionCache.asciiValueCharacters + value.length <= 2 * 1024 * 1024) {
+    cache.set(value, result);
+    executionCache.asciiValueCharacters += value.length;
+  }
   return result;
+}
+function cachedRequiredLiteralScan(value, context) {
+  const matcher = context?.program?.requiredLiteralMatcher;
+  const executionCache = context?.executionCache;
+  const cache = executionCache?.requiredLiteralResults;
+  if (!matcher || value.length < 32) return undefined;
+  const cached = cache?.get(value);
+  if (cached !== undefined) return cached;
+  const result = matcher.scan(value);
+  if (
+    cache &&
+    cache.size < 512 &&
+    executionCache.requiredLiteralCharacters + value.length <= 4 * 1024 * 1024
+  ) {
+    cache.set(value, result);
+    executionCache.requiredLiteralCharacters += value.length;
+  }
+  return result;
+}
+function cachedHasAnyRequiredLiteral(value, terms, context) {
+  if (!terms?.length) return undefined;
+  const scanned = cachedRequiredLiteralScan(value, context);
+  if (!scanned?.ascii || !scanned.hits) return undefined;
+  for (const id of terms)
+    if (scanned.hits[id >>> 5] & (1 << (id & 31))) return true;
+  return false;
+}
+function cachedHasRequiredLiteralGroups(value, groups, context) {
+  if (!groups?.length) return undefined;
+  const scanned = cachedRequiredLiteralScan(value, context);
+  if (!scanned?.ascii || !scanned.hits) return undefined;
+  for (const group of groups) {
+    let found = false;
+    for (const id of group) {
+      if (scanned.hits[id >>> 5] & (1 << (id & 31))) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) return false;
+  }
+  return true;
 }
 function getFastRegexHelpers(context): FastRegexHelpers | undefined {
   const executionCache = context?.executionCache;
@@ -993,20 +1064,23 @@ function getFastRegexHelpers(context): FastRegexHelpers | undefined {
     lowercase: (value) => cachedAsciiLower(value, context),
     isByteString: (value) => cachedByteString(value, context),
     isAscii: (value) => cachedAscii(value, context),
+    hasAnyLiteral: (value, terms) => cachedHasAnyRequiredLiteral(value, terms, context),
+    hasRequiredLiteralGroups: (value, groups) =>
+      cachedHasRequiredLiteralGroups(value, groups, context),
   };
 }
 function cachedDetector(value, kind, context, detect) {
   const executionCache = context?.executionCache;
   const cache = executionCache?.detectorResults?.[kind];
-  if (!cache || value.length > 16 * 1024) return detect(value);
+  if (!cache) return detect(value);
   if (cache.has(value)) return cache.get(value);
   const result = detect(value);
   if (
-    cache.size < 16 &&
-    executionCache.detectorValueCharacters + value.length <= 128 * 1024
+    cache.size < 512 &&
+    executionCache.detectorValueCharacters[kind] + value.length <= 4 * 1024 * 1024
   ) {
     cache.set(value, result);
-    executionCache.detectorValueCharacters += value.length;
+    executionCache.detectorValueCharacters[kind] += value.length;
   }
   return result;
 }
@@ -1373,7 +1447,7 @@ function hasRcePrefixDelimiter(value, context) {
     }
   }
   if (cache && value.length <= 2 * 1024 * 1024) {
-    if (cache.size >= 16) cache.delete(cache.keys().next().value);
+    if (cache.size >= 512) cache.delete(cache.keys().next().value);
     cache.set(value, found);
   }
   return found;
@@ -1684,6 +1758,18 @@ function compileStaticComparator(condition) {
       const expected = integer(operand);
       return (value) => integer(value) >= expected;
     }
+    case "validatebyterange": {
+      const allowed = new Uint8Array(256);
+      for (const [start, end] of condition.ranges) allowed.fill(1, start, end + 1);
+      return (value) => {
+        for (let index = 0; index < value.length; index++) {
+          const code = value.charCodeAt(index);
+          if (code > 255) throw new Error("SecLang byte string contains a non-byte character");
+          if (!allowed[code]) return true;
+        }
+        return false;
+      };
+    }
   }
   return undefined;
 }
@@ -1691,7 +1777,7 @@ function createMatchValueEvaluator(step) {
   const op = step.operator;
   const actions = step.actions;
   const staticComparator = compileStaticComparator(op);
-  return function evaluateMatchValue(name, value, tx, context) {
+  const evaluateMatchValue = function evaluateMatchValue(name, value, tx, context) {
     let dynamicRegex = null;
     if (op.op === "rx" && op.dynamic)
       dynamicRegex = op.dynamicRegexBackend.compile(macro(op.operand, tx, context), {
@@ -1763,6 +1849,62 @@ function createMatchValueEvaluator(step) {
     }
     return matched;
   };
+  evaluateMatchValue.cacheableResult = !op.dynamic;
+  evaluateMatchValue.testStatic = (value, tx, context) => {
+    let result = false;
+    let capture: string | undefined;
+    let groups: [string, string][] | undefined;
+    if (op.op === "rx") {
+      result = regexTest(op.regex, value, context, op.operand, op.fastRegex);
+      if (actions.capture && result) {
+        const matcher = op.regex.matcher(value);
+        result = matcher.find();
+        if (result) {
+          groups = [];
+          for (let index = 0; index <= op.regex.groupCount(); index++) {
+            const group = matcher.group(index);
+            if (group !== null) groups.push([String(index), group]);
+          }
+        }
+      }
+    } else if (op.op === "detectsqli") {
+      const detected = cachedDetector(value, "sqli", context, op.detectors.sqli);
+      result = detected.matched;
+      capture = detected.fingerprint;
+    } else if (op.op === "pm" || op.op === "pmfromfile") {
+      const lower = cachedAsciiLower(value, context);
+      if (actions.capture) {
+        capture = op.phraseMatcher.match(lower, value);
+        result = capture !== undefined;
+      } else {
+        result = op.phraseMatcher.test(lower);
+      }
+    } else if (staticComparator) result = staticComparator(value, tx, context);
+    else result = compares(value, op, tx, context);
+    return {
+      matched: op.negated ? !result : result,
+      groups,
+      capture: result && actions.capture ? capture : undefined,
+    };
+  };
+  evaluateMatchValue.applyStaticResult = (name, value, tx, context, result) => {
+    if (result.groups) {
+      for (const [key, group] of result.groups) {
+        tx.set(key, group);
+        context.executionCache?.txValues?.delete(key);
+      }
+    }
+    if (result.capture !== undefined) {
+      tx.set("0", result.capture);
+      context.executionCache?.txValues?.delete("0");
+    }
+    if (!result.matched) return;
+    context.matchedValue = value;
+    context.matchedName = name;
+    context.matchedVars.push([name, value]);
+    actions.runEffects?.(tx, context);
+  };
+  return evaluateMatchValue;
 }
 function match(step, request, tx, phase, context, transformCache) {
   if (step.unconditional) {
@@ -1777,14 +1919,38 @@ function match(step, request, tx, phase, context, transformCache) {
   const hasTransforms = transforms.length > 0;
   const isMulti = Boolean(step.actions.multiMatch);
   const evaluate = step.evaluateValue;
+  const transformedValues = !isMulti && hasTransforms && source.length >= 8 ? new Map() : undefined;
+  const transformValue = (raw) => {
+    if (!transformedValues)
+      return transformed(raw, transforms, context, transformCache, step.actions.transformationKey);
+    if (transformedValues.has(raw)) return transformedValues.get(raw);
+    const result = transformed(raw, transforms, context, transformCache, step.actions.transformationKey);
+    transformedValues.set(raw, result);
+    return result;
+  };
+  if (!isMulti && source.length >= 8 && evaluate.cacheableResult) {
+    const values = new Array(source.length);
+    const results = new Map();
+    for (let index = 0; index < source.length; index++) {
+      const raw = source[index]![1];
+      const value = hasTransforms ? transformValue(raw) : raw;
+      values[index] = value;
+      if (!results.has(value)) results.set(value, evaluate.testStatic(value, tx, context));
+    }
+    for (let index = 0; index < source.length; index++) {
+      const result = results.get(values[index]);
+      if (result.matched || result.groups?.length || result.capture !== undefined)
+        evaluate.applyStaticResult(source[index]![0], values[index], tx, context, result);
+      if (result.matched) matched = true;
+    }
+    return matched;
+  }
   for (let s = 0; s < source.length; s++) {
     const [name, raw] = source[s];
     if (!isMulti) {
       if (evaluate(
         name,
-        hasTransforms
-          ? transformed(raw, transforms, context, transformCache, step.actions.transformationKey)
-          : raw,
+        hasTransforms ? transformValue(raw) : raw,
         tx,
         context,
       )) matched = true;
@@ -2131,9 +2297,13 @@ export function executeSecLang(
     lowerValues: new Map(),
     lowerValueCharacters: 0,
     byteValues: new Map(),
+    byteValueCharacters: 0,
     asciiValues: new Map(),
+    asciiValueCharacters: 0,
+    requiredLiteralResults: new Map(),
+    requiredLiteralCharacters: 0,
     detectorResults: { sqli: new Map(), xss: new Map() },
-    detectorValueCharacters: 0,
+    detectorValueCharacters: { sqli: 0, xss: 0 },
     unixShellSyntax: new Map(),
     selectedValues: new Map(),
     txValues: new Map(),

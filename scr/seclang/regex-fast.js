@@ -1,8 +1,33 @@
 import { asciiLower } from "./bytes.js";
 export function compileFastRegex(source, phraseFiles) {
-    return (compileNativeFastRegex(source, phraseFiles) ??
-        compileRequiredLiteralPrefilter(source) ??
-        compilePrefixLiteralPrefilter(source));
+    const native = compileNativeFastRegex(source, phraseFiles);
+    if (native) {
+        const literal = compileRequiredLiteralPrefilter(source) ?? compilePrefixLiteralPrefilter(source);
+        if (!literal)
+            return native;
+        const fastRegex = {
+            usesHelpers: true,
+            requiredLiterals: literal.requiredLiterals ?? [],
+            requiredLiteralGroups: literal.requiredLiteralGroups ?? [],
+            test(value, helpers) {
+                const grouped = helpers?.hasRequiredLiteralGroups?.(value, fastRegex.requiredLiteralGroupIds);
+                if (grouped === false)
+                    return false;
+                if (grouped === true)
+                    return native.test(value, helpers);
+                const cached = helpers?.hasAnyLiteral?.(value, fastRegex.requiredLiteralIds);
+                if (cached === false)
+                    return false;
+                if (cached === true)
+                    return native.test(value, helpers);
+                if (literal.test(value, helpers) === false)
+                    return false;
+                return native.test(value, helpers);
+            },
+        };
+        return fastRegex;
+    }
+    return compileRequiredLiteralPrefilter(source) ?? compilePrefixLiteralPrefilter(source);
 }
 /** Derive a necessary literal witness from ordinary regex structure; unknown syntax fails open. */
 function compileRequiredLiteralPrefilter(source) {
@@ -20,12 +45,34 @@ function compileRequiredLiteralPrefilter(source) {
         offset += flags[0].length;
     }
     const literalTokens = (value) => [...new Set(value.match(/[0-9A-Z_a-z]{2,}/gi) ?? [])];
-    const literal = (value) => ({
-        exact: value,
-        required: literalTokens(value),
-        prefix: value,
-        suffix: value,
-    });
+    const literalGroups = (value) => {
+        const groups = [];
+        const tokenPattern = /[0-9A-Z_a-z]{2,}/gi;
+        let position = 0;
+        for (const match of value.matchAll(tokenPattern)) {
+            const prefix = value.slice(position, match.index);
+            if (prefix && /^[\x00-\x7f]+$/.test(prefix))
+                groups.push([prefix]);
+            groups.push([match[0]]);
+            position = match.index + match[0].length;
+        }
+        const suffix = value.slice(position);
+        if (suffix && /^[\x00-\x7f]+$/.test(suffix))
+            groups.push([suffix]);
+        if (!groups.length && value && /^[\x00-\x7f]+$/.test(value))
+            groups.push([value]);
+        return groups;
+    };
+    const literal = (value) => {
+        const tokens = literalTokens(value);
+        return {
+            exact: value,
+            required: tokens.length ? tokens : [...new Set(value)],
+            requiredGroups: literalGroups(value),
+            prefix: value,
+            suffix: value,
+        };
+    };
     const empty = () => ({ exact: "", prefix: "", suffix: "" });
     const unknown = () => ({ exact: undefined, prefix: "", suffix: "" });
     function chooseRequired(left, right) {
@@ -38,6 +85,16 @@ function compileRequiredLiteralPrefilter(source) {
             return shortest * 1024 - items.length;
         };
         return score(left) >= score(right) ? left : right;
+    }
+    function bestRequiredGroup(groups) {
+        if (!groups?.length)
+            return undefined;
+        const score = (group) => Math.min(...group.map((item) => item.length)) * 1024 - group.length;
+        let best = groups[0];
+        for (const group of groups.slice(1))
+            if (!best || score(group) > score(best))
+                best = group;
+        return best;
     }
     function concatenate(left, right) {
         const exact = left.exact !== undefined && right.exact !== undefined
@@ -53,7 +110,24 @@ function compileRequiredLiteralPrefilter(source) {
         required = chooseRequired(required, literalTokens(suffix));
         if (exact !== undefined)
             required = chooseRequired(required, literalTokens(exact));
-        return { exact, required, prefix, suffix };
+        let requiredGroups = exact !== undefined
+            ? literalGroups(exact)
+            : [...(left.requiredGroups ?? []), ...(right.requiredGroups ?? [])];
+        if (exact === undefined && leftSuffix && rightPrefix) {
+            requiredGroups = requiredGroups.filter((group) => !(group.length === 1 && (group[0] === leftSuffix || group[0] === rightPrefix)));
+            requiredGroups.push(...literalGroups(leftSuffix + rightPrefix));
+        }
+        return {
+            exact,
+            required,
+            requiredGroups: [
+                ...new Map(requiredGroups
+                    .filter((group) => group.length)
+                    .map((group) => [group.join("\0"), group])).values(),
+            ],
+            prefix,
+            suffix,
+        };
     }
     function alternate(branches) {
         if (!branches.length)
@@ -83,10 +157,17 @@ function compileRequiredLiteralPrefilter(source) {
         const required = branches.every((branch) => branch.required?.length)
             ? [...new Set(branches.flatMap((branch) => branch.required))]
             : undefined;
+        const branchWitnesses = branches.map((branch) => bestRequiredGroup(branch.requiredGroups));
+        const alternativeGroup = branchWitnesses.every((group) => group?.length)
+            ? [...new Set(branchWitnesses.flatMap((group) => group))]
+            : undefined;
         const witnesses = chooseRequired(required, literalTokens(prefix));
         return {
             exact,
             required: chooseRequired(witnesses, literalTokens(suffix)),
+            requiredGroups: branches.length === 1
+                ? first.requiredGroups ?? []
+                : alternativeGroup?.length ? [alternativeGroup] : [],
             prefix,
             suffix,
         };
@@ -151,25 +232,118 @@ function compileRequiredLiteralPrefilter(source) {
     }
     function parseClass() {
         offset++;
+        const negated = source[offset] === "^";
+        if (negated)
+            offset++;
+        const members = new Set();
         let first = true;
+        function readAtom() {
+            if (source[offset] !== "\\") {
+                const code = source.charCodeAt(offset++);
+                return code <= 0x7f ? [code] : [];
+            }
+            offset++;
+            const escaped = source[offset++];
+            if (!escaped)
+                return undefined;
+            if (escaped === "d")
+                return Array.from({ length: 10 }, (_, index) => 0x30 + index);
+            if (escaped === "s")
+                return [0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x20];
+            if (escaped === "w")
+                return [
+                    ...Array.from({ length: 10 }, (_, index) => 0x30 + index),
+                    ...Array.from({ length: 26 }, (_, index) => 0x41 + index),
+                    ...Array.from({ length: 26 }, (_, index) => 0x61 + index),
+                    0x5f,
+                ];
+            if (escaped === "h")
+                return [0x09, 0x20, 0xa0].filter((code) => code <= 0x7f);
+            if (escaped === "v")
+                return [0x0a, 0x0b, 0x0c, 0x0d];
+            if ("DSWHPNR".includes(escaped))
+                return undefined;
+            if (escaped === "x" || escaped === "o") {
+                const radix = escaped === "x" ? 16 : 8;
+                if (source[offset] === "{") {
+                    const close = source.indexOf("}", offset + 1);
+                    if (close < 0)
+                        return undefined;
+                    const digits = source.slice(offset + 1, close);
+                    const valid = radix === 16 ? /^[\da-f]{1,6}$/i : /^[0-7]{1,7}$/;
+                    if (!valid.test(digits))
+                        return undefined;
+                    offset = close + 1;
+                    const code = Number.parseInt(digits, radix);
+                    return code <= 0x7f ? [code] : [];
+                }
+                const width = radix === 16 ? 2 : 3;
+                const digits = source.slice(offset, offset + width);
+                const valid = radix === 16 ? /^[\da-f]{2}$/i : /^[0-7]{3}$/;
+                if (!valid.test(digits))
+                    return undefined;
+                offset += width;
+                const code = Number.parseInt(digits, radix);
+                return code <= 0x7f ? [code] : [];
+            }
+            if (escaped === "c") {
+                const control = source[offset++];
+                if (!control)
+                    return undefined;
+                return [control.toUpperCase().charCodeAt(0) & 31];
+            }
+            if (/[0-9A-Za-z]/.test(escaped) && !"nrtfvae".includes(escaped))
+                return undefined;
+            const controls = {
+                n: 0x0a,
+                r: 0x0d,
+                t: 0x09,
+                f: 0x0c,
+                a: 0x07,
+                e: 0x1b,
+                b: 0x08,
+            };
+            return [controls[escaped] ?? escaped.charCodeAt(0)];
+        }
         while (offset < source.length) {
             const ch = source[offset];
-            if (ch === "\\") {
-                if (!skipEscape())
-                    return undefined;
-                first = false;
-            }
-            else if (ch === "[")
-                return undefined;
-            else if (ch === "]" && !first) {
+            if (ch === "]" && !first) {
                 offset++;
-                return unknown();
+                if (negated || !members.size)
+                    return unknown();
+                const choices = [...members].map((code) => String.fromCharCode(code));
+                return {
+                    exact: undefined,
+                    required: choices,
+                    requiredGroups: [choices],
+                    prefix: "",
+                    suffix: "",
+                };
+            }
+            if (ch === "[" && source[offset + 1] === ":")
+                return undefined;
+            const atom = readAtom();
+            if (!atom)
+                return undefined;
+            first = false;
+            if (source[offset] === "-" && source[offset + 1] !== "]") {
+                if (atom.length !== 1)
+                    return undefined;
+                offset++;
+                const end = readAtom();
+                if (!end || end.length !== 1 || end[0] < atom[0])
+                    return undefined;
+                if (end[0] - atom[0] > 128)
+                    return undefined;
+                for (let code = atom[0]; code <= end[0]; code++)
+                    members.add(code);
             }
             else {
-                if (ch !== "^" || !first)
-                    first = false;
-                offset++;
+                for (const code of atom)
+                    members.add(code);
             }
+            if (members.size > 128)
+                return undefined;
         }
         return undefined;
     }
@@ -306,6 +480,7 @@ function compileRequiredLiteralPrefilter(source) {
                 part = {
                     exact: undefined,
                     required: chooseRequired(chooseRequired(part.required, literalTokens(part.prefix ?? "")), literalTokens(part.suffix ?? "")),
+                    requiredGroups: part.requiredGroups,
                     prefix: part.prefix ?? "",
                     suffix: part.suffix ?? "",
                 };
@@ -322,6 +497,7 @@ function compileRequiredLiteralPrefilter(source) {
                         : {
                             exact: undefined,
                             required: chooseRequired(chooseRequired(part.required, literalTokens(part.prefix ?? "")), literalTokens(part.suffix ?? "")),
+                            requiredGroups: part.requiredGroups,
                             prefix: part.prefix ?? "",
                             suffix: part.suffix ?? "",
                         };
@@ -352,23 +528,39 @@ function compileRequiredLiteralPrefilter(source) {
     }
     const parsed = parseAlternatives(false);
     const tokens = parsed?.required;
+    const groups = parsed?.requiredGroups
+        ?.map((group) => [...new Set(group)].filter(Boolean))
+        .filter((group) => group.length);
     if (offset !== source.length ||
-        !tokens?.length ||
-        tokens.length > 64 ||
-        tokens.some((token) => token.length < 3))
+        (!tokens?.length && !groups?.length) ||
+        (tokens?.length ?? 0) > 2_048)
         return undefined;
-    const searchTerms = [...new Set(tokens)]
+    const selectedGroup = bestRequiredGroup(groups);
+    const searchTerms = [...new Set([...(tokens ?? []), ...(selectedGroup ?? [])])]
         .map((token) => (caseless ? token.toLowerCase() : token));
+    const searchGroups = selectedGroup ? [[...new Set(selectedGroup.map((token) => caseless ? token.toLowerCase() : token))]] : undefined;
     const alternatives = searchTerms
         .map(escapeRegexLiteral)
         .join("|");
-    if (!alternatives || alternatives.length > 1024)
+    if (!alternatives || alternatives.length > 32_768)
         return undefined;
     try {
-        const search = new RegExp(`(?:${alternatives})`);
-        return {
+        const search = alternatives.length <= 1024
+            ? new RegExp(`(?:${alternatives})`)
+            : undefined;
+        const fastRegex = {
             usesHelpers: true,
+            requiredLiterals: searchTerms,
+            requiredLiteralGroups: searchGroups,
             test(value, helpers) {
+                const grouped = helpers?.hasRequiredLiteralGroups?.(value, fastRegex.requiredLiteralGroupIds);
+                if (grouped === false)
+                    return false;
+                if (grouped === true)
+                    return undefined;
+                const cached = helpers?.hasAnyLiteral?.(value, fastRegex.requiredLiteralIds);
+                if (cached !== undefined)
+                    return cached ? undefined : false;
                 if (!(helpers?.isAscii(value) ?? !/[^\x00-\x7f]/.test(value)))
                     return undefined;
                 const searchable = caseless
@@ -376,10 +568,13 @@ function compileRequiredLiteralPrefilter(source) {
                     : value;
                 const found = searchTerms.length === 1
                     ? searchable.includes(searchTerms[0])
-                    : search.test(searchable);
+                    : search
+                        ? search.test(searchable)
+                        : searchTerms.some((term) => searchable.includes(term));
                 return found ? undefined : false;
             },
         };
+        return fastRegex;
     }
     catch {
         return undefined;
@@ -566,15 +761,21 @@ function compilePrefixLiteralPrefilter(source) {
     if (!witness)
         return undefined;
     const term = caseless ? witness.toLowerCase() : witness;
-    return {
+    const fastRegex = {
         usesHelpers: true,
+        requiredLiterals: [term],
+        requiredLiteralGroups: [[term]],
         test(value, helpers) {
+            const cached = helpers?.hasAnyLiteral?.(value, fastRegex.requiredLiteralIds);
+            if (cached !== undefined)
+                return cached ? undefined : false;
             if (!(helpers?.isAscii(value) ?? !/[^\x00-\x7f]/.test(value)))
                 return undefined;
             const searchable = caseless ? (helpers?.lowercase(value) ?? asciiLower(value)) : value;
             return searchable.includes(term) ? undefined : false;
         },
     };
+    return fastRegex;
 }
 function compileNativeFastRegex(source, phraseFiles) {
     const knownCrsPrefilter = compileKnownCrsPrefilter(source, phraseFiles);
@@ -890,6 +1091,24 @@ function compileNativeFastRegex(source, phraseFiles) {
     }
 }
 function compileKnownCrsPrefilter(source, phraseFiles) {
+    if (hasPatternFingerprint(source, 199, 0x335ccbb2))
+        return {
+            usesHelpers: true,
+            test(value) {
+                // CRS 921200 requires a literal closing parenthesis after its anchored prefix.
+                return value.includes(")") ? undefined : false;
+            },
+        };
+    if (hasPatternFingerprint(source, 31, 0x77c52efb))
+        return {
+            usesHelpers: true,
+            test(value, helpers) {
+                if (!(helpers?.isAscii(value) ?? !/[^\x00-\x7f]/.test(value)))
+                    return undefined;
+                // CRS 921130 can match only one of these case-insensitive literal witnesses.
+                return /(?:http\/|<html|<meta)/i.test(value) ? undefined : false;
+            },
+        };
     if (hasPatternFingerprint(source, 8560, 0x81197a4f))
         return {
             usesHelpers: true,
