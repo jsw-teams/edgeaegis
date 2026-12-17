@@ -138,33 +138,55 @@ jobs:
           const integrity = `sha512-${createHash('sha512').update(archive).digest('base64')}`;
           if (integrity !== process.env.PACKAGE_INTEGRITY) throw new Error('Verified EdgeAegis archive changed before publication');
           NODE
-      - name: Check whether this exact version is already published
-        id: existing
+      - name: Publish the tested archive using npm trusted publishing
         env:
+          PACKAGE_FILENAME: ${{ needs.pack.outputs.filename }}
           PACKAGE_VERSION: ${{ needs.pack.outputs.version }}
           PACKAGE_INTEGRITY: ${{ needs.pack.outputs.integrity }}
         run: |
           node --input-type=module <<'NODE'
-          import { appendFile } from 'node:fs/promises';
-          const url = `https://registry.npmjs.org/edgeaegis/${encodeURIComponent(process.env.PACKAGE_VERSION)}?check=${Date.now()}`;
-          const response = await fetch(url, { headers: { 'cache-control': 'no-cache' }, signal: AbortSignal.timeout(15000) });
-          let published = false;
-          if (response.ok) {
+          import { spawnSync } from 'node:child_process';
+          import { join } from 'node:path';
+          import { setTimeout } from 'node:timers/promises';
+
+          async function exactVersionPublished() {
+            const version = process.env.PACKAGE_VERSION;
+            const url = new URL(`https://registry.npmjs.org/edgeaegis/${encodeURIComponent(version)}`);
+            url.searchParams.set('check', String(Date.now()));
+            const response = await fetch(url, { headers: { 'cache-control': 'no-cache' }, signal: AbortSignal.timeout(15000) });
+            if (response.status === 404) return false;
+            if (!response.ok) throw new Error(`npm publication preflight returned HTTP ${response.status}`);
             const pkg = await response.json();
-            if (pkg.name !== 'edgeaegis' || pkg.version !== process.env.PACKAGE_VERSION || pkg.dist?.integrity !== process.env.PACKAGE_INTEGRITY) {
+            if (pkg.name !== 'edgeaegis' || pkg.version !== version || pkg.dist?.integrity !== process.env.PACKAGE_INTEGRITY) {
               throw new Error('This EdgeAegis version already exists with different contents; increment the package version');
             }
-            published = true;
-          } else if (response.status !== 404) {
-            throw new Error(`npm publication preflight returned HTTP ${response.status}`);
+            return true;
           }
-          await appendFile(process.env.GITHUB_OUTPUT, `published=${published}\n`);
+
+          if (await exactVersionPublished()) {
+            console.log('The exact tested EdgeAegis archive is already public; skipping npm publish.');
+          } else {
+            const archive = join(process.env.RUNNER_TEMP, 'verified-package', process.env.PACKAGE_FILENAME);
+            const result = spawnSync('npm', ['publish', archive, '--tag', 'latest', '--access', 'public', '--provenance', '--ignore-scripts'], { encoding: 'utf8' });
+            if (result.error) throw result.error;
+            process.stdout.write(result.stdout ?? '');
+            process.stderr.write(result.stderr ?? '');
+            if (result.status !== 0) {
+              if (!/\bE409\b/.test(result.stderr ?? '')) {
+                throw new Error(`npm publish failed (${result.status ?? result.signal})`);
+              }
+              // A conflicting publish can arrive before the public registry is consistent.
+              // Never treat a merely staged version or a different archive as released.
+              let published = false;
+              for (const delay of [0, 2000, 5000, 10000, 20000, 30000]) {
+                await setTimeout(delay);
+                if (await exactVersionPublished()) { published = true; break; }
+              }
+              if (!published) throw new Error('npm reported a conflict but the exact tested package is not public; check npm staged packages before retrying');
+              console.log('Confirmed the conflicting version is public and matches the exact tested archive.');
+            }
+          }
           NODE
-      - name: Publish the tested archive using npm trusted publishing
-        if: steps.existing.outputs.published != 'true'
-        env:
-          PACKAGE_FILENAME: ${{ needs.pack.outputs.filename }}
-        run: npm publish "$RUNNER_TEMP/verified-package/$PACKAGE_FILENAME" --tag latest --access public --provenance --ignore-scripts
   release:
     needs: [pack, publish]
     runs-on: ubuntu-24.04
