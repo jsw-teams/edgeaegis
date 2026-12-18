@@ -50,3 +50,9 @@ Each adapter reads only its own platform's trusted header and never chains or fa
 ## Shared intelligence service (optional)
 
 Self-host the zero-dependency exchange server with `src/intel-server.js` and configure `sharedIntel` in `aegis.config.js` with separate opt-in flags (`uploadEnabled`, `subscribeEnabled`, `autoApplyMode`).
+
+When using `high_confidence_block` with subscriptions, set a **separate**, secret `feedSigningSecret` (at least 32 characters) on both the client and exchange server. The server requires configured `nodeKeys` for authenticated uploads; a submitted `sourceId` is replaced with the authenticated node identity so one node cannot claim multiple independent sources. Unsigned or altered feeds are rejected before ingestion. Do not enable network-wide blocking without trusted node credentials and monitoring.
+
+## Browser challenges
+
+Set `challenge.enabled: true` only with a configured HMAC key (`challenge.keys`) and a deliberate client integration. A 403 challenge response returns `x-edgeaegis-challenge-token`, `x-edgeaegis-challenge-expires` and `x-edgeaegis-challenge-bits`. The client finds a bounded alphanumeric proof value such that `SHA256(token + ':' + proof)` has at least the advertised number of leading zero bits, and retries using `x-edgeaegis-challenge` (token) and `x-edgeaegis-proof` (solution). A token echoed without proof is rejected. The challenge is optional computational friction, not a CAPTCHA or proof of a human. Local replay protection is per running instance; use an atomic distributed `consumeIfAbsent` store when cross-node one-time verification is required.
