@@ -48,6 +48,17 @@ export function createShield(config = {}, runtime = {}) {
     : config.waf || {};
   const waf = createWafEngine(lightWafConfig);
   const wafInspector = crsEnabled ? runtime.wafInspector : null;
+  // Derive custom-rule inspection requirements once per shield, not per request.
+  const crsCustomRules = crsEnabled && Array.isArray(config.waf?.customRules)
+    ? config.waf.customRules
+    : [];
+  const hasCrsCustomRules = crsCustomRules.some((rule) =>
+    rule && rule.id && rule.pattern instanceof RegExp &&
+    ["path", "query", "body", "ua", "headers"].includes(rule.target || "path")
+  );
+  const hasCrsCustomBodyRules = crsCustomRules.some((rule) =>
+    rule && rule.id && rule.pattern instanceof RegExp && rule.target === "body"
+  );
   if (config.waf?.engine === "crs" && typeof wafInspector?.inspect !== "function")
     throw new Error("CRS mode was requested, but this adapter did not load a CRS inspector");
   if (config.waf?.engine === "crs" && config.waf.enabled === false)
@@ -387,10 +398,8 @@ export function createShield(config = {}, runtime = {}) {
                 : undefined
             };
         let hit = wafInspector ? wafInspector.inspect(inspection) : waf.inspect(inspection);
-        if (!hit && wafInspector && config.waf?.customRules?.length) {
-          const hasCustomBodyRules = config.waf.customRules.some((rule) => rule?.target === "body");
-          const hasCustomHeaderRules = config.waf.customRules.some((rule) => rule?.target === "headers");
-          const customBodyText = hasCustomBodyRules && bodyBytes
+        if (!hit && wafInspector && hasCrsCustomRules) {
+          const customBodyText = hasCrsCustomBodyRules && bodyBytes
             ? UTF8_DECODER.decode(bodyBytes)
             : "";
           hit = waf.inspect({
@@ -398,7 +407,7 @@ export function createShield(config = {}, runtime = {}) {
             search: url.search,
             userAgent: request.headers.get("user-agent") || "",
             bodyText: customBodyText,
-            headers: hasCustomHeaderRules && waf.inspectHeaders
+            headers: waf.inspectHeaders
               ? Array.from(request.headers, ([name, value]) => name + ": " + value).join("\n")
               : "",
           });
