@@ -226,12 +226,13 @@ export async function createCrsWaf(
     detectors,
   });
   const contexts = new WeakMap();
-  const inspectsResponseHeaders = program.instructions.some(
-    (rule) => "actions" in rule && rule.actions.phase === 3,
+  // The compiled phase index is already built during SecLang compilation.
+  // Check the relevant phase buckets directly rather than scanning every rule.
+  const hasExecutablePhase = (phase) => program.phaseInstructions.get(phase).some(
+    (rule) => rule.type !== "marker" && rule.actions.phase === phase,
   );
-  const inspectsResponseBody = program.instructions.some(
-    (rule) => "actions" in rule && rule.actions.phase === 4,
-  );
+  const inspectsResponseHeaders = hasExecutablePhase(3);
+  const inspectsResponseBody = hasExecutablePhase(4);
 
   return {
     inspect({ request, bodyBytes, bodyText, clientIp, inspectBody = true }) {
