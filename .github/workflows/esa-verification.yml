@@ -1,0 +1,27 @@
+name: ESA verification
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  esa:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install
+      - run: npm run build:esa
+      - run: |
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import worker from './dist/esa/worker.js';
+          const headers = {'ali-real-client-ip':'192.0.2.1'};
+          const good = await worker.fetch(new Request('https://example.com/health',{headers}));
+          assert.equal(good.status,200);
+          const bad = await worker.fetch(new Request('https://example.com/health?q=%3Cscript%3Ealert(1)%3C%2Fscript%3E',{headers}));
+          assert.equal(bad.status,403);
+          JS
