@@ -32,6 +32,7 @@ EdgeAegis is a zero-runtime-dependency Fetch API firewall and reverse proxy for 
    - Separate browser challenge flow and API client signature flow (`x-edgeaegis-ts`, `x-edgeaegis-nonce`, `x-edgeaegis-sig`).
    - Configurable `nonJsPolicy` (`allow_observe`, `fallback_rate_limit`, `block`) and `allowMachineClients`.
    - Passing a challenge only moderates risk score with a bounded TTL; it **never** skips full OWASP CRS inspection.
+   - Browser challenges also require a bounded SHA-256 proof-of-work (`browserWorkBits`, 12–24; default 12). The signed token alone is insufficient; return `x-edgeaegis-challenge` and `x-edgeaegis-proof` with a solution whose SHA-256 digest of `token:proof` has the required leading zero bits. This raises automation cost but does **not** establish human identity. Cross-node nonce replay prevention requires atomic `replayStore.consumeIfAbsent(nonce, expiresAt)`.
 
 4. **CVE Virtual Patching & Automated Sync (`src/virtual-patch.js`, `tools/sync-cve-patches.mjs`)**
    - Treats virtual patches explicitly as temporary mitigations (`temporaryMitigation: true`).
