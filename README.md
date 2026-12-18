@@ -1,157 +1,79 @@
 # EdgeAegis
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/jsw-teams/edgeaegis)
-[![Deploy via ESA Pages](https://img.shields.io/badge/Deploy-ESA%20Pages-orange)](https://esa.console.aliyun.com/)
+[简体中文](README.zh-CN.md) | **English**
 
-EdgeAegis is a Fetch API firewall and reverse proxy for edge workers and Node.js. Production adapters use the complete SecLang/OWASP CRS ruleset with the PCRE2 and libinjection engines.
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/jsw-teams/edgeaegis)
+[![Open Aliyun ESA Console](https://img.shields.io/badge/Aliyun%20ESA-Console%20Import-orange)](https://esa.console.aliyun.com/)
+
+EdgeAegis is a zero-runtime-dependency Fetch API firewall and reverse proxy for edge workers and Node.js. All production adapters run the complete native SecLang/OWASP CRS ruleset with PCRE2 and libinjection WebAssembly engines.
 
 ## Requirements
 
 - Node.js 20.19 or newer for the complete SecLang/CRS engine and Node server.
-- Node.js 22.12 or newer to build the Cloudflare worker with Wrangler.
+- Node.js 22.12 or newer for Wrangler builds.
+- Zero third-party runtime dependencies (enforced by `npm run audit:runtime`).
 
-The published runtime has no third-party package dependencies. The listed development tools are used only for source compilation, tests, and provider build checks; they are not imported by the deployed request handlers.
+## Six Self-Developed Core Mechanisms
 
-Install development tools once to run the full source and provider checks:
+1. **Cross-Request Behavioral Correlation Engine (`src/adaptive-risk.js`)**
+   - Normalizes IPv4, IPv6 (`/64` prefix default), and optional session binding (`ip|s:<session>`) to reduce NAT/shared-egress collateral blocking.
+   - Tracks bounded path templates (collapsing numeric IDs and UUIDs), path change sequences, sensitive probe paths, inter-arrival interval anomalies (low-and-slow periodic scanning), and UA shifts.
+   - Uses bounded LRU + TTL + exponential half-life decay, plus optional `exportDelta()` / `mergeRemoteState()` cross-node sync hooks.
+   - Benign path diversity alone never triggers blocking or challenges.
 
-```sh
-npm install
-npm run doctor
-npm run dev
-```
+2. **Adaptive Risk Scoring & Decision Engine (`src/adaptive-risk.js`, integrated in `src/shield.js`)**
+   - Fuses weighted attack evidence (category, severity, reliability, cross-category bonus) with deduplication cooldowns and bounded normal-traffic recovery (poisoning resistant).
+   - Supports per-route baselines (`routeBaselines`) and graduated modes: `off`, `observe`, `block` (legacy threshold block), and `enforce` (`observe` / `rate_limit` / `challenge` / `block` / `temp_ban`).
+   - Supports policy versioning (`updatePolicy()`), false-positive feedback (`recordFalsePositive()`), fast rollback (`rollbackPolicy()`), and structured explainable events.
+   - Fixed `src/shield.js` response finalization so non-attack upstream `5xx` or response-size-limit hits never penalize `adaptiveRisk`.
 
-The server listens on `127.0.0.1:8787` by default. Run `npm test` to audit runtime dependencies, build the verified CRS bundle, and validate the complete CRS corpus.
+3. **Active Security Challenge & Request Authenticity (`src/challenge.js`)**
+   - Web Crypto HMAC-SHA256 short-lived signed tokens with nonce replay protection, key rotation (`activeKeyId` + `keys`), and binding to session, purpose, and scope.
+   - Separate browser challenge flow and API client signature flow (`x-edgeaegis-ts`, `x-edgeaegis-nonce`, `x-edgeaegis-sig`).
+   - Configurable `nonJsPolicy` (`allow_observe`, `fallback_rate_limit`, `block`) and `allowMachineClients`.
+   - Passing a challenge only moderates risk score with a bounded TTL; it **never** skips full OWASP CRS inspection.
 
-## Complete rules and CPU use
+4. **CVE Virtual Patching & Automated Sync (`src/virtual-patch.js`, `tools/sync-cve-patches.mjs`)**
+   - Treats virtual patches explicitly as temporary mitigations (`temporaryMitigation: true`).
+   - Supports `user` vs `upstream` priority, `observe` / `canary` / `enforce` modes, expiry, route/method scoping, CRUD (`upsertPatch`, `removePatch`, `setPatchEnabled`), and rollback.
+   - Unverified candidate rules (`verified !== true`) are strictly barred from production blocking.
+   - Automated scheduled + manual sync workflow in `.github/workflows/rule-sync.yml`.
 
-The standard Cloudflare Worker adapter loads the complete checked-in SecLang/OWASP CRS bundle. It runs inbound request and outbound response phases on every request; it does not switch to a reduced ruleset to lower CPU. The module initializes the compiled matcher once per isolate, and the request path reuses that instance. Response-size, input-size, and shared-buffer limits bound memory and regex work without removing rules; oversized or unreadable inspected responses fail closed.
+5. **Distributed Shared Security Intelligence (`src/shared-intel.js`, `src/intel-server.js`)**
+   - Separate opt-in controls: `uploadEnabled`, `subscribeEnabled`, `autoApplyMode` (`off` | `observe` | `high_confidence_block`). All default to disabled.
+   - Strictly strips raw bodies, cookies, `Authorization`, tokens, secrets, and PII via `sanitizeIntelSignal()`.
+   - HMAC-SHA256 node authentication, source reputation scoring, multi-source cross-validation (`minSourcesForBlock`), expiration, revocation, and graceful offline fallback.
+   - Includes a self-hostable zero-dependency Node exchange server (`src/intel-server.js`).
 
-The Node/VPS server and CLI default configuration also load the complete CRS engine through the local Node WebAssembly runtime:
+6. **Self-Developed SecLang Engine Optimization (`scr/seclang/`, `tools/build-esa.mjs`)**
+   - Preserves full SecLang semantics (chain, TX, variable sets, transformations, anomaly scoring, exclusions, request/response phases).
+   - Eliminates unnecessary header stringification in `src/shield.js` when custom CRS rules do not target `headers`.
+   - Reports exact ESA bundle size, WASM module sizes, and 4 MB soft / 5 MB hard headroom in `tools/build-esa.mjs`.
 
-```js
-waf: {
-  enabled: true,
-  mode: "block",
-  engine: "crs",
-  crs: {
-    maxResponseBytes: 1024 * 1024
-  }
-}
-```
+## Deployment
 
-The CRS engine uses a checked-in source bundle and PCRE2/libinjection WASM modules. It validates the integrity of bundled upstream files and enforces a response inspection limit.
-
-If an API intentionally accepts a MIME type outside the CRS defaults, append only that type with `waf.crs.allowedRequestContentTypes`. The engine adds it to CRS's existing protocol policy before request rules run, so the upstream content-type rule remains active. For example, a DNS-over-HTTPS endpoint can allow `application/dns-message` without skipping CRS inspection.
-
-```js
-waf: {
-  engine: "crs",
-  crs: {
-    allowedRequestContentTypes: ["application/dns-message"],
-  },
-}
-```
-
-```sh
-npm run build:crs:cloudflare
-npm run deploy
-```
-
-The Cloudflare deploy button and `wrangler.jsonc` both select this full-rules adapter. Use the target account's Worker CPU metrics to tune implementation hotspots while preserving the complete rule execution.
-
-Netlify Edge uses a generated self-contained Deno-compatible bundle. `npm run build:netlify` embeds the checked-in Wasm bytes into that bundle; Deno compiles each module once at isolate startup. This avoids a runtime asset request and avoids Deno's experimental raw-byte import requirement. Netlify documents Deno as its Edge runtime and recommends bundled ESM for generated integrations.
-
-Refresh the source bundle manually with:
-
-```sh
-npm run rules:sync
-```
-
-This resolves the current upstream release, verifies every downloaded Git blob, strictly compiles every source rule, checks representative inbound and outbound attacks, differentially checks regex prefilters against PCRE2, and requires a 10 KiB form-request p95 under 10 ms before atomically replacing the checked-in bundle. The command builds the verifier from current source first, so synchronization cannot use a stale local engine. Transient network errors receive a bounded retry with a timeout and backoff. A failed fetch or validation leaves the last verified bundle in place.
-
-Rule synchronization is manual. Run the commands above after an upstream release and review the generated bundle; eligible changes pushed to `main` are verified and published by `.github/workflows/publish.yml` using npm trusted publishing. There is no scheduled rule-sync workflow.
-
-## Static error pages
-
-Edit the complete HTML files in `respond/`:
-
-- `403.html` for WAF denials.
-- `404.html` for missing routes.
-- `5xx.html` for origin, worker, and internal server failures.
-
-Each source must be a complete HTML document smaller than 256 KiB. The only runtime template values are `{{status}}`, `{{ruleId}}`, and `{{errorCode}}`; inserted values are HTML-escaped. Pages are served with a restrictive Content Security Policy and `no-store` headers. Browser requests that accept HTML receive the page; API clients receive JSON. `HEAD` responses keep the status and headers but have no body.
-
-`npm run build` emits standalone `dist/<platform>/errors/403.html`, `404.html`, and `5xx.html` files and embeds the same page source in the generated worker. The Cloudflare adapters import the `respond/*.html` files with Wrangler's `Text` rule. For other adapters, an optional `errorPages` object in `aegis.config.js` can provide trusted inline HTML pages.
-
-## Routes and configuration
-
-`aegis.config.js` is the main configuration. It defines route targets, allowed hosts, request limits, rate limits, WAF rules, and response headers. A route can forward to an origin or invoke a registered function such as the built-in `/health` handler. The proxy streams origin responses and converts origin errors into the configured static 5xx page for browser requests.
-
-Business-specific rules can be added to `waf.customRules`; they run alongside the complete CRS checks:
-
-```js
-customRules: [
-  { id: "private-path", target: "path", pattern: /^\/private/i, message: "Restricted path" }
-]
-```
-
-The default guardrails are a 2 KiB URL limit, 64 normalized header names, 1 MiB for declared and CRS-inspected request bodies, 128 active requests, and a shared 16 MiB per-instance request/response inspection buffer. Oversized requests return 413/431; active-request or buffer pressure returns 503 with `Retry-After`. The byte budget covers EdgeAegis's application inspection copies, not the platform's network buffers, base runtime memory, or compiled CRS WebAssembly memory. If `waf.inspectBody` is disabled, the request body streams without buffering; when a request has no declared `Content-Length`, that streaming path is bounded by the hosting runtime rather than `maxBodyBytes`.
-
-The Cloudflare Worker runs complete CRS inspection over the bounded request body (1 MiB by default) and inspects responses up to `waf.crs.maxResponseBytes` (1 MiB by default). Request and response inspection share `limits.maxBufferedBodyBytes`; response inspection reserves three times each chunk size for the stream tee, accumulated chunks, and contiguous inspection copy. PCRE2 applies a 100,000-match limit, depth limit of 1,000, and 64 MiB WebAssembly memory limit. These bounds constrain input size and pathological matching while keeping the full rules active. They do not provide a strict per-request CPU deadline, so inspect the target account's deployed Worker CPU metrics after rollout.
-
-### IP groups for free edge functions
-
-Use `ipGroups` for reusable IPv4 and IPv6 CIDR blocks without depending on paid provider-side IP Group APIs or runtime network lookups:
-
-```js
-ipGroups: [
-  { id: "known-abuse", action: "block", cidrs: ["198.51.100.0/24", "2001:db8:dead::/48"] },
-  { id: "trusted-office", action: "allow", cidrs: ["203.0.113.8/32"] }
-]
-```
-
-These documentation ranges are examples only. Replace them with reviewed addresses before using the rules. EdgeAegis compiles lists into IPv4/IPv6 prefix tries at startup, allows up to 32 groups and 512 CIDRs, and matches in at most 32 or 128 bit steps. Block groups run before local rate limiting and WAF inspection; block always wins over overlapping allow groups. Allow groups exempt matching clients from local rate limiting. With the complete CRS engine enabled, neither IP nor path allowlists bypass CRS inspection. Invalid CIDRs and duplicate same-action prefixes fail during startup instead of silently weakening the policy.
-
-Adapters use provider-specific client-IP headers and do not fall back to arbitrary `X-Real-IP` or `X-Forwarded-For` values. Cloudflare uses `CF-Connecting-IP`; Tencent EdgeOne uses `EO-Connecting-IP`; ESA uses `ali-real-client-ip`. ESA adds that header through Managed Conversion, which must be enabled for the site. See the [ESA Managed Conversion guide](https://help.aliyun.com/zh/edge-security-acceleration/esa/user-guide/managed-conversion).
-
-Tencent documents managed IP groups as Standard and Enterprise plan features, while the free EO package provides basic WAF and DDoS protection. EdgeAegis's local matcher provides the same CIDR-based block/allow checks inside an EdgeAegis function on the free plan without invoking a paid IP-group service. See [EO IP Groups](https://edgeone.ai/document/57246) and the [EO Free Plan](https://cloud.tencent.com/document/product/1552/118985).
+- **Cloudflare Workers (One-Click Deploy)**: Click the Deploy to Cloudflare button above, or run `npm run build:crs:cloudflare && npm run deploy`.
+- **Alibaba Cloud ESA Pages (Console Import)**: [Open the ESA Console](https://esa.console.aliyun.com/) and import `jsw-teams/edgeaegis` (`main` branch). This is a console entry point, not a pre-filled one-click auth URL. The root `esa.jsonc` supplies `buildCommand: "npm run build:esa"` and `entry: "./dist/esa/worker.js"`. Enable the trusted `ali-real-client-ip` Managed Conversion header, and do **not** configure static assets that bypass the WAF.
+  - CLI alternative: `npm install && npm run deploy:esa` (requires `ESA_ACCESS_KEY_ID` / `ESA_ACCESS_KEY_SECRET` via `esa-cli login` or CI secrets).
+- **Vercel / Netlify / EdgeOne / Node.js / VPS**: See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 ## Commands
 
 | Command | Purpose |
 | --- | --- |
-| `npm run dev` | Start the local server on loopback. |
-| `npm run start` | Start the Node server for production use. |
-| `npm run build [platform]` | Generate a platform worker and static error pages. |
-| `npm run build:cloudflare` | Build the Cloudflare full-CRS Worker entry. |
-| `npm run build:esa` | Build the Alibaba ESA Fetch API function entry. |
-| `npm run build:edgeone` | Build the Tencent EdgeOne Fetch API function entry. |
-| `npm run doctor` | Load the config and report the runtime version. |
-| `npm run bench` | Run the built-in lightweight WAF benchmark. |
-| `npm test` | Audit runtime dependencies, build the CRS bundle, and validate the complete CRS corpus. |
-| `npm run build:crs:cloudflare` | Dry-run the CRS Cloudflare worker bundle. |
-| `npm run deploy` | Compile full CRS assets and deploy the Cloudflare Worker. |
-| `npm run rules:sync` | Fetch, verify, and compile the latest registered rules. |
+| `npm run audit:runtime` | Verify zero runtime third-party dependencies |
+| `npm run test:security` | Verify adaptive risk, challenge, virtual patch, shared intel, and shield integration |
+| `npm run test:ip-groups` | Verify CIDR IP group matching |
+| `npm run test` | Run full dependency audit, CRS build, regex/base64/form/IP/security/CRS tests |
+| `npm run build:esa` | Build self-contained ESA ESM bundle (CRS + PCRE2 + libinjection + HTML) with size diagnostics |
+| `npm run build:crs:cloudflare` | Dry-run Cloudflare Workers full-CRS bundle |
+| `npm run rules:sync` | Fetch, verify, and compile latest OWASP CRS bundle |
+| `npm run cve:sync` | Run CVE virtual patch research sync (`--dry-run`, `--offline` supported) |
 
-## Alibaba Cloud ESA Pages
+## Docs
 
-Import this repository in ESA Functions and Pages, select main and deploy. The root esa.jsonc supplies the build and function entry automatically. Configure your origin in aegis.config.js before deployment. Do not configure static assets: all requests must reach the firewall.
-
-Alternatively, install and authenticate the official ESA CLI, then run:
-
-```sh
-npm install
-npm run deploy:esa
-```
-
-The build embeds the complete CRS and both WASM modules into a single ESM file and rejects bundles exceeding 4 MB. Enable the trusted ali-real-client-ip Managed Conversion header. Verify /health and CRS blocking on the deployed runtime before routing production traffic.
-
-[Official GitHub import guide](https://help.aliyun.com/zh/edge-security-acceleration/esa/user-guide/connect-pages-to-github)
-
-## Development docs
-
-- [Configuration and first request](docs/TUTORIAL.md)
-- [Build and deploy](docs/DEPLOYMENT.md)
+- [Build and Deployment Guide](docs/DEPLOYMENT.md)
+- [Configuration and First Request](docs/TUTORIAL.md)
 
 ## License
 

@@ -1,4 +1,8 @@
 export { createShield } from "./shield.js";
+export { createAdaptiveRisk, deriveClientIdentity, normalizeIpBucket, normalizePathTemplate } from "./adaptive-risk.js";
+export { createChallengeEngine } from "./challenge.js";
+export { createVirtualPatchEngine } from "./virtual-patch.js";
+export { createSharedIntelClient, sanitizeIntelSignal } from "./shared-intel.js";
 export { compileIpGroups } from "./ip-groups.js";
 export { getTrustedClientIp, supportedClientIpPlatforms } from "./client-ip.js";
 export { createWafEngine } from "./waf.js";

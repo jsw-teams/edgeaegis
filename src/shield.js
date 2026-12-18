@@ -5,11 +5,16 @@
  * 1. 并发背压信号量检查 (O(1) 整型计数，防雪崩)
  * 2. 边界检查 (URL 长度、Host 白名单、Content-Length 上限)
  * 3. 路由匹配 (O(1) 精确 Map -> 最长前缀) & 方法校验
- * 4. IP 令牌桶限流与临时封禁检查 (O(1) LRU)
- * 5. 限流白名单快速判断 -> 完整 CRS 或显式选择的本地规则引擎
- * 6. 分发至同运行时业务函数或流式反向代理，并附加安全响应头
+ * 4. 静态 CIDR IP 组阻断 / 限流与封禁检查 (O(1) LRU)
+ * 5. 跨请求行为关联与自适应风险决策（observe / rate_limit / challenge / block / temp_ban）
+ * 6. 可选共享情报高置信阻断 & CVE 虚拟补丁（临时缓解层）
+ * 7. 完整 OWASP CRS / SecLang 或显式选择的本地规则引擎（白名单与挑战通过均不跳过 CRS）
+ * 8. 分发至同运行时业务函数或流式反向代理，响应检查与安全响应头
  */
 import { createAdaptiveRisk } from "./adaptive-risk.js";
+import { createChallengeEngine } from "./challenge.js";
+import { createVirtualPatchEngine } from "./virtual-patch.js";
+import { createSharedIntelClient } from "./shared-intel.js";
 import { RateLimiter } from "./lru.js";
 import { createWafEngine } from "./waf.js";
 import { createRouter } from "./router.js";
@@ -18,6 +23,20 @@ import { createErrorPageResponse, validateErrorPage } from "./error-pages.js";
 import { compileIpGroups } from "./ip-groups.js";
 
 const UTF8_DECODER = new TextDecoder();
+
+function inferCategory(ruleId = "") {
+  const id = String(ruleId).toLowerCase();
+  if (id.includes("942") || id.includes("sqli")) return "sqli";
+  if (id.includes("941") || id.includes("xss")) return "xss";
+  if (id.includes("932") || id.includes("cmd") || id.includes("rce")) return "rce";
+  if (id.includes("930") || id.includes("lfi") || id.includes("traversal")) return "lfi";
+  if (id.includes("ssrf")) return "ssrf";
+  if (id.includes("913") || id.includes("bot") || id.includes("scanner")) return "scanner";
+  if (id.includes("vpatch") || id.includes("cve")) return "cve";
+  if (id.includes("intel")) return "intel";
+  if (id.includes("920") || id.includes("921")) return "protocol";
+  return "custom";
+}
 
 export function createShield(config = {}, runtime = {}) {
   const limits = {
@@ -42,7 +61,10 @@ export function createShield(config = {}, runtime = {}) {
 
   const publicHosts = new Set((config.publicHosts || []).map((h) => h.toLowerCase()));
   const rateLimiter = new RateLimiter(config.rateLimit || {});
-  const adaptiveRisk = createAdaptiveRisk(config.adaptiveRisk);
+  const adaptiveRisk = runtime.adaptiveRisk || createAdaptiveRisk(config.adaptiveRisk);
+  const challengeEngine = runtime.challengeEngine || createChallengeEngine(config.challenge);
+  const virtualPatchEngine = runtime.virtualPatchEngine || createVirtualPatchEngine(config.virtualPatches);
+  const sharedIntel = runtime.sharedIntel || createSharedIntelClient(config.sharedIntel);
   const ipGroups = compileIpGroups(config.ipGroups || []);
   const crsEnabled = config.waf?.engine === "crs";
   const lightWafConfig = crsEnabled
@@ -60,6 +82,9 @@ export function createShield(config = {}, runtime = {}) {
   );
   const hasCrsCustomBodyRules = crsCustomRules.some((rule) =>
     rule && rule.id && rule.pattern instanceof RegExp && rule.target === "body"
+  );
+  const hasCrsCustomHeaderRules = crsCustomRules.some((rule) =>
+    rule && rule.id && rule.pattern instanceof RegExp && rule.target === "headers"
   );
   if (config.waf?.engine === "crs" && typeof wafInspector?.inspect !== "function")
     throw new Error("CRS mode was requested, but this adapter did not load a CRS inspector");
@@ -113,6 +138,10 @@ export function createShield(config = {}, runtime = {}) {
     blockedWaf: 0,
     blockedIpGroups: 0,
     blockedRateLimit: 0,
+    blockedAdaptiveRisk: 0,
+    challengedRequests: 0,
+    blockedVirtualPatch: 0,
+    blockedSharedIntel: 0,
     rejectedOverload: 0,
     proxied: 0,
     functionCalls: 0
@@ -142,8 +171,8 @@ export function createShield(config = {}, runtime = {}) {
     }
   }
 
-  function makeBlockedResponse(request, status, code, ruleId, retryAfter) {
-    const extra = { "cache-control": "no-store", "x-edgeaegis-rule": ruleId };
+  function makeBlockedResponse(request, status, code, ruleId, retryAfter, extraHeaders) {
+    const extra = { "cache-control": "no-store", "x-edgeaegis-rule": ruleId, ...(extraHeaders || {}) };
     if (retryAfter) extra["retry-after"] = String(retryAfter);
     return applySecurityHeaders(createErrorPageResponse(request, status, code, ruleId, htmlErrors), extra);
   }
@@ -220,7 +249,7 @@ export function createShield(config = {}, runtime = {}) {
     }
   }
 
-  async function finalizeResponse(request, response, { clientIp, path, skipWaf, requestContext }) {
+  async function finalizeResponse(request, response, { clientIp, path, skipWaf, requestContext, riskMeta }) {
     if (response.status === 101) return response;
     if (!skipWaf && waf.enabled && wafInspector?.inspectResponse) {
       const hit = await wafInspector.inspectResponse({
@@ -241,19 +270,27 @@ export function createShield(config = {}, runtime = {}) {
       if (hit) {
         stats.blockedWaf += 1;
         emitEvent({
-            type: "waf_hit",
-            mode: waf.mode,
-            ip: clientIp,
-            path,
-            ruleId: hit.rule.id,
-            target: hit.target,
-          }, requestContext);
+          type: "waf_hit",
+          mode: waf.mode,
+          ip: clientIp,
+          path,
+          ruleId: hit.rule.id,
+          target: hit.target,
+        }, requestContext);
         if (waf.mode === "block") {
           const nonAttackResponseFailure = response.status >= 500 || hit.status >= 500 ||
             hit.rule.id === "seclang-response-size-limit" ||
             hit.rule.id === "seclang-response-inspection-failed";
-          if (!nonAttackResponseFailure) rateLimiter.recordAttack(clientIp);
-            adaptiveRisk.attack(clientIp);
+          if (!nonAttackResponseFailure) {
+            rateLimiter.recordAttack(clientIp);
+            adaptiveRisk.attack(clientIp, Date.now(), {
+              ...riskMeta,
+              ruleId: hit.rule.id,
+              category: inferCategory(hit.rule.id),
+              severity: "high",
+              path,
+            });
+          }
           cancelBody(response.body);
           return makeBlockedResponse(request, hit.status || 403, "waf_blocked", hit.rule.id);
         }
@@ -328,6 +365,11 @@ export function createShield(config = {}, runtime = {}) {
 
       // 4. 客户端 IP 提取（优先信任云平台/Node 传入的 verifiedClientIp）
       const clientIp = ctx.clientIp || "";
+      const riskMeta = {
+        method: request.method,
+        userAgent: request.headers.get("user-agent") || "",
+        sessionId: ctx.sessionId || "",
+      };
 
       // Static IP groups short-circuit before per-instance rate tracking and
       // body inspection, independent of paid provider-side IP-group APIs.
@@ -338,15 +380,81 @@ export function createShield(config = {}, runtime = {}) {
         return makeBlockedResponse(request, 403, "ip_group_blocked", `ip-group-${ipGroupMatch.id}`);
       }
 
-      // 5. 限流与封禁检查
+      // 5. 限流、封禁与自适应风险决策
       const rateLimitExempt = ipGroupMatch?.action === "allow" || waf.isAllowlisted(url.pathname, clientIp);
       const skipWaf = !wafInspector && rateLimitExempt;
-      const risk = adaptiveRisk.observe(clientIp, url.pathname);
-      if (!rateLimitExempt && risk.blocked) {
-        emitEvent({type:"adaptive_risk",ip:clientIp,path:url.pathname,score:risk.score},requestContext);
-        return makeBlockedResponse(request,429,"adaptive_risk","adaptive-risk");
-      }
+
       if (!rateLimitExempt) {
+        const risk = adaptiveRisk.observe(clientIp, url.pathname, Date.now(), riskMeta);
+        if (risk.blocked) {
+          stats.blockedAdaptiveRisk += 1;
+          emitEvent({
+            type: "adaptive_risk",
+            action: risk.action,
+            ip: clientIp,
+            path: url.pathname,
+            score: risk.score,
+            reason: risk.reason,
+            factors: risk.factors,
+            policyVersion: risk.policyVersion,
+          }, requestContext);
+          return makeBlockedResponse(request, risk.action === "temp_ban" ? 403 : 429, "adaptive_risk", "adaptive-risk");
+        }
+        if (risk.challenged && challengeEngine.enabled) {
+          const presented = request.headers.get("x-edgeaegis-challenge");
+          let verified = false;
+          if (presented) {
+            const check = await challengeEngine.verifyChallengeToken(presented, {
+              sessionBind: riskMeta.sessionId || clientIp,
+              purpose: "browser",
+              scope: url.pathname,
+              proof: request.headers.get("x-edgeaegis-proof") || "",
+            });
+            verified = check.valid;
+          }
+          if (!verified) {
+            const issued = await challengeEngine.issueChallenge({
+              identity: clientIp,
+              sessionBind: riskMeta.sessionId || clientIp,
+              purpose: "browser",
+              scope: url.pathname,
+            });
+            if (!issued.issued) return makeBlockedResponse(request, 429, "challenge_unavailable", "edgeaegis-challenge");
+            if (issued.issued) {
+              stats.challengedRequests += 1;
+              emitEvent({
+                type: "challenge_issued",
+                ip: clientIp,
+                path: url.pathname,
+                score: risk.score,
+                policyVersion: risk.policyVersion,
+              }, requestContext);
+              return makeBlockedResponse(request, 403, "challenge_required", "edgeaegis-challenge", undefined, {
+                "x-edgeaegis-challenge-token": issued.token,
+                "x-edgeaegis-challenge-expires": String(issued.expiresAt),
+                "x-edgeaegis-challenge-bits": String(issued.workBits),
+              });
+            }
+          } else {
+            // 挑战通过仅适度缓解风险分与更新 TTL，绝不跳过下方完整 CRS 检测
+            adaptiveRisk.recordChallengePass(clientIp, Date.now(), riskMeta);
+          }
+        }
+        if (risk.rateLimited) {
+          stats.blockedRateLimit += 1;
+          emitEvent({
+            type: "adaptive_risk",
+            action: "rate_limit",
+            ip: clientIp,
+            path: url.pathname,
+            score: risk.score,
+            reason: risk.reason,
+            factors: risk.factors,
+            policyVersion: risk.policyVersion,
+          }, requestContext);
+          return makeBlockedResponse(request, 429, "adaptive_rate_limit", "adaptive-risk", 5);
+        }
+
         const rate = rateLimiter.check(clientIp);
         if (!rate.allowed) {
           stats.blockedRateLimit += 1;
@@ -355,7 +463,7 @@ export function createShield(config = {}, runtime = {}) {
         }
       }
 
-      // 6. WAF 检测。完整 CRS 不受限流白名单影响。
+      // 6. WAF 检测。完整 CRS 不受限流白名单或挑战通过影响。
       let bodyBytes;
       if (!skipWaf && waf.enabled) {
         let bodyText = "";
@@ -391,12 +499,49 @@ export function createShield(config = {}, runtime = {}) {
           }
         }
 
+        // 6a. 可选 CVE 虚拟补丁（临时缓解层，仅已验证且启用的规则才会拦截）
+        if (virtualPatchEngine.enabled) {
+          const vHit = virtualPatchEngine.inspect({
+            method: request.method,
+            pathname: url.pathname,
+            search: url.search,
+            bodyText: bodyBytes && virtualPatchEngine.requiresBody ? UTF8_DECODER.decode(bodyBytes) : bodyText,
+            userAgent: riskMeta.userAgent,
+            headers: virtualPatchEngine.requiresHeaders ? Array.from(request.headers, ([name,value]) => `${name}: ${value}`).join("\n") : "",
+            clientIp,
+          });
+          if (vHit) {
+            emitEvent({
+              type: "virtual_patch_hit",
+              mode: vHit.mode,
+              ip: clientIp,
+              path: url.pathname,
+              ruleId: vHit.rule.id,
+              cveId: vHit.cveId,
+              temporaryMitigation: true,
+            }, requestContext);
+            if (vHit.enforced) {
+              stats.blockedVirtualPatch += 1;
+              if (!rateLimitExempt) {
+                adaptiveRisk.attack(clientIp, Date.now(), {
+                  ...riskMeta,
+                  ruleId: vHit.rule.id,
+                  category: "cve",
+                  severity: vHit.severity,
+                  path: url.pathname,
+                });
+              }
+              return makeBlockedResponse(request, 403, "virtual_patch_blocked", vHit.rule.id);
+            }
+          }
+        }
+
         const inspection = wafInspector
           ? { request, bodyBytes, clientIp, inspectBody: route.bodyInspection !== "passthrough" }
           : {
               pathname: url.pathname,
               search: url.search,
-              userAgent: request.headers.get("user-agent") || "",
+              userAgent: riskMeta.userAgent,
               bodyText,
               bodyBytes,
               request,
@@ -413,9 +558,9 @@ export function createShield(config = {}, runtime = {}) {
           hit = waf.inspect({
             pathname: url.pathname,
             search: url.search,
-            userAgent: request.headers.get("user-agent") || "",
+            userAgent: riskMeta.userAgent,
             bodyText: customBodyText,
-            headers: waf.inspectHeaders
+            headers: hasCrsCustomHeaderRules
               ? Array.from(request.headers, ([name, value]) => name + ": " + value).join("\n")
               : "",
           });
@@ -423,17 +568,36 @@ export function createShield(config = {}, runtime = {}) {
 
         if (hit) {
           stats.blockedWaf += 1;
+          const category = inferCategory(hit.rule.id);
           emitEvent({
-              type: "waf_hit",
-              mode: waf.mode,
-              ip: clientIp,
-              path: url.pathname,
+            type: "waf_hit",
+            mode: waf.mode,
+            ip: clientIp,
+            path: url.pathname,
+            ruleId: hit.rule.id,
+            target: hit.target,
+            category,
+          }, requestContext);
+          if (sharedIntel.uploadEnabled) {
+            sharedIntel.queueSignal({
+              category,
               ruleId: hit.rule.id,
-              target: hit.target,
-            }, requestContext);
+              pathTemplate: url.pathname,
+              confidence: 0.75,
+              actionHint: "observe",
+            });
+          }
           if (waf.mode === "block") {
-            rateLimiter.recordAttack(clientIp);
-            adaptiveRisk.attack(clientIp);
+            if (!rateLimitExempt) {
+              rateLimiter.recordAttack(clientIp);
+              adaptiveRisk.attack(clientIp, Date.now(), {
+                ...riskMeta,
+                ruleId: hit.rule.id,
+                category,
+                severity: "high",
+                path: url.pathname,
+              });
+            }
             return makeBlockedResponse(request, hit.status || 403, "waf_blocked", hit.rule.id);
           }
         }
@@ -458,12 +622,12 @@ export function createShield(config = {}, runtime = {}) {
           requestId: ctx.requestId,
           method: request.method,
         });
-        return finalizeResponse(request, res, { clientIp, path: url.pathname, skipWaf, requestContext });
+        return finalizeResponse(request, res, { clientIp, path: url.pathname, skipWaf, requestContext, riskMeta });
       }
 
       stats.proxied += 1;
       const proxiedRes = await proxy(request, url, route, bodyBytes);
-      return finalizeResponse(request, proxiedRes, { clientIp, path: url.pathname, skipWaf, requestContext });
+      return finalizeResponse(request, proxiedRes, { clientIp, path: url.pathname, skipWaf, requestContext, riskMeta });
     } catch (error) {
       let path = "/";
       try { path = new URL(request.url).pathname; } catch { /* Keep the safe fallback path. */ }
@@ -481,6 +645,22 @@ export function createShield(config = {}, runtime = {}) {
 
   return {
     handle,
-    getStats: () => ({ ...stats, activeRequests, bufferedBodyBytes, trackedIps: rateLimiter.trackedCount })
+    engines: {
+      adaptiveRisk,
+      challengeEngine,
+      virtualPatchEngine,
+      sharedIntel,
+    },
+    getStats: () => ({
+      ...stats,
+      activeRequests,
+      bufferedBodyBytes,
+      trackedIps: rateLimiter.trackedCount,
+      bannedIps: rateLimiter.bannedCount,
+      adaptiveRisk: adaptiveRisk.getStats(),
+      challenge: challengeEngine.getStats(),
+      virtualPatches: virtualPatchEngine.getStats(),
+      sharedIntel: sharedIntel.getStats(),
+    })
   };
 }

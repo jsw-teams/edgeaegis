@@ -14,6 +14,8 @@ jobs:
         with:
           node-version: 24
       - run: npm install
+      - run: npm run audit:runtime
+      - run: node tools/verify-security-mechanisms.mjs
       - run: npm run build:esa
       - run: |
           node --input-type=module <<'JS'
@@ -22,6 +24,11 @@ jobs:
           const headers = {'ali-real-client-ip':'192.0.2.1'};
           const good = await worker.fetch(new Request('https://example.com/health',{headers}));
           assert.equal(good.status,200);
-          const bad = await worker.fetch(new Request('https://example.com/health?q=%3Cscript%3Ealert(1)%3C%2Fscript%3E',{headers}));
-          assert.equal(bad.status,403);
+          const badXss = await worker.fetch(new Request('https://example.com/health?q=%3Cscript%3Ealert(1)%3C%2Fscript%3E',{headers}));
+          assert.equal(badXss.status,403);
+          const badSqli = await worker.fetch(new Request('https://example.com/health?q=1%20UNION%20SELECT%20password%20FROM%20users',{headers}));
+          assert.equal(badSqli.status,403);
+          const badLfi = await worker.fetch(new Request('https://example.com/health?file=../../../../etc/passwd',{headers}));
+          assert.equal(badLfi.status,403);
+          console.log('ESA runtime verification passed: health=200, xss=403, sqli=403, lfi=403');
           JS
