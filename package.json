@@ -95,11 +95,11 @@
     "test:ip-groups": "node tools/verify-ip-groups.mjs"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.12",
     "esbuild": "^0.28.2",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
-    "wrangler": "^4.169.0"
+    "wrangler": "^4.173.1"
   },
   "keywords": [
     "waf",
