@@ -1,6 +1,7 @@
 # EdgeAegis
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/jsw-teams/edgeaegis)
+[![Deploy via ESA Pages](https://img.shields.io/badge/Deploy-ESA%20Pages-orange)](https://esa.console.aliyun.com/)
 
 EdgeAegis is a Fetch API firewall and reverse proxy for edge workers and Node.js. Production adapters use the complete SecLang/OWASP CRS ruleset with the PCRE2 and libinjection engines.
 
@@ -131,6 +132,21 @@ Tencent documents managed IP groups as Standard and Enterprise plan features, wh
 | `npm run build:crs:cloudflare` | Dry-run the CRS Cloudflare worker bundle. |
 | `npm run deploy` | Compile full CRS assets and deploy the Cloudflare Worker. |
 | `npm run rules:sync` | Fetch, verify, and compile the latest registered rules. |
+
+## Alibaba Cloud ESA Pages
+
+Import this repository in ESA Functions and Pages, select main and deploy. The root esa.jsonc supplies the build and function entry automatically. Configure your origin in aegis.config.js before deployment. Do not configure static assets: all requests must reach the firewall.
+
+Alternatively, install and authenticate the official ESA CLI, then run:
+
+```sh
+npm install
+npm run deploy:esa
+```
+
+The build embeds the complete CRS and both WASM modules into a single ESM file and rejects bundles exceeding 4 MB. Enable the trusted ali-real-client-ip Managed Conversion header. Verify /health and CRS blocking on the deployed runtime before routing production traffic.
+
+[Official GitHub import guide](https://help.aliyun.com/zh/edge-security-acceleration/esa/user-guide/connect-pages-to-github)
 
 ## Development docs
 
