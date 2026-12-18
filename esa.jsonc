@@ -1,0 +1,6 @@
+{
+  "name": "edgeaegis",
+  "entry": "./dist/esa/worker.js",
+  "installCommand": "npm install",
+  "buildCommand": "npm run build:esa"
+}
