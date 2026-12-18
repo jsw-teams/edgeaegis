@@ -243,6 +243,43 @@ import { createShield } from "../src/shield.js";
   assert.equal(riskCalls, 0, "Non-attack response size limit MUST NOT penalize adaptiveRisk");
 }
 
+// 6. Shared intelligence must require independently corroborated signals and
+// a matching local CRS event before escalating monitor mode to blocking.
+{
+  const intel = createSharedIntelClient({
+    autoApplyMode: "high_confidence_block",
+    minSourcesForBlock: 2,
+    blockConfidenceThreshold: 0.7,
+  });
+  const signature = sanitizeIntelSignal({
+    category: "sqli", ruleId: "942100", pathTemplate: "/search",
+  }).sigHash;
+  const first = { sigHash: signature, category: "sqli", sourceId: "independent-a",
+    confidence: 0.99, actionHint: "block" };
+  intel.ingest(first);
+  const localInspector = {
+    inspect: ({ request }) => new URL(request.url).search.includes("UNION")
+      ? { rule: { id: "942100" }, target: "query", status: 403 }
+      : null,
+  };
+  const shield = createShield({
+    routes: [{ pattern: "/search", target: "function:ok", methods: ["GET"] }],
+    waf: { enabled: true, mode: "monitor", engine: "crs" },
+  }, { sharedIntel: intel, wafInspector: localInspector,
+    functions: { ok: async () => new Response("ok") } });
+  const request = () => new Request("https://example.com/search?q=UNION+SELECT");
+  const before = await shield.handle(request(), { clientIp: "198.51.100.22" });
+  assert.equal(before.status, 200, "One source must not impose a shared-intel block");
+  intel.ingest({ ...first, sourceId: "independent-b" });
+  const after = await shield.handle(request(), { clientIp: "198.51.100.22" });
+  assert.equal(after.status, 403, "Two authenticated feed sources plus CRS hit should block");
+  assert.equal(shield.getStats().blockedSharedIntel, 1);
+  const normal = await shield.handle(new Request("https://example.com/search"), {
+    clientIp: "198.51.100.22",
+  });
+  assert.equal(normal.status, 200, "Shared intel must not block unmatched requests");
+}
+
 // 6. CVE body detection must remain active in complete CRS mode.
 {
   const shield = createShield({
@@ -262,4 +299,4 @@ import { createShield } from "../src/shield.js";
   assert.equal(res.status, 403, "CVE body patch must inspect bounded bytes in full CRS mode");
 }
 
-console.log(JSON.stringify({ ok: true, suites: ["adaptive-risk", "challenge", "virtual-patch", "shared-intel", "shield-integration"] }));
+console.log(JSON.stringify({ ok: true, suites: ["adaptive-risk", "challenge", "virtual-patch", "shared-intel", "shared-intel-shield", "shield-integration"] }));
