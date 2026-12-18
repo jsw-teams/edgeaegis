@@ -9,6 +9,7 @@
  * 5. 限流白名单快速判断 -> 完整 CRS 或显式选择的本地规则引擎
  * 6. 分发至同运行时业务函数或流式反向代理，并附加安全响应头
  */
+import { createAdaptiveRisk } from "./adaptive-risk.js";
 import { RateLimiter } from "./lru.js";
 import { createWafEngine } from "./waf.js";
 import { createRouter } from "./router.js";
@@ -41,6 +42,7 @@ export function createShield(config = {}, runtime = {}) {
 
   const publicHosts = new Set((config.publicHosts || []).map((h) => h.toLowerCase()));
   const rateLimiter = new RateLimiter(config.rateLimit || {});
+  const adaptiveRisk = createAdaptiveRisk(config.adaptiveRisk);
   const ipGroups = compileIpGroups(config.ipGroups || []);
   const crsEnabled = config.waf?.engine === "crs";
   const lightWafConfig = crsEnabled
@@ -251,6 +253,7 @@ export function createShield(config = {}, runtime = {}) {
             hit.rule.id === "seclang-response-size-limit" ||
             hit.rule.id === "seclang-response-inspection-failed";
           if (!nonAttackResponseFailure) rateLimiter.recordAttack(clientIp);
+            adaptiveRisk.attack(clientIp);
           cancelBody(response.body);
           return makeBlockedResponse(request, hit.status || 403, "waf_blocked", hit.rule.id);
         }
@@ -338,6 +341,11 @@ export function createShield(config = {}, runtime = {}) {
       // 5. 限流与封禁检查
       const rateLimitExempt = ipGroupMatch?.action === "allow" || waf.isAllowlisted(url.pathname, clientIp);
       const skipWaf = !wafInspector && rateLimitExempt;
+      const risk = adaptiveRisk.observe(clientIp, url.pathname);
+      if (!rateLimitExempt && risk.blocked) {
+        emitEvent({type:"adaptive_risk",ip:clientIp,path:url.pathname,score:risk.score},requestContext);
+        return makeBlockedResponse(request,429,"adaptive_risk","adaptive-risk");
+      }
       if (!rateLimitExempt) {
         const rate = rateLimiter.check(clientIp);
         if (!rate.allowed) {
@@ -425,6 +433,7 @@ export function createShield(config = {}, runtime = {}) {
             }, requestContext);
           if (waf.mode === "block") {
             rateLimiter.recordAttack(clientIp);
+            adaptiveRisk.attack(clientIp);
             return makeBlockedResponse(request, hit.status || 403, "waf_blocked", hit.rule.id);
           }
         }
