@@ -14,7 +14,7 @@
 import { createAdaptiveRisk } from "./adaptive-risk.js";
 import { createChallengeEngine } from "./challenge.js";
 import { createVirtualPatchEngine } from "./virtual-patch.js";
-import { createSharedIntelClient } from "./shared-intel.js";
+import { createSharedIntelClient, sanitizeIntelSignal } from "./shared-intel.js";
 import { RateLimiter } from "./lru.js";
 import { createWafEngine } from "./waf.js";
 import { createRouter } from "./router.js";
@@ -578,14 +578,35 @@ export function createShield(config = {}, runtime = {}) {
             target: hit.target,
             category,
           }, requestContext);
+          // Only apply a shared-intel block when a local rule has independently
+          // matched and the deployment explicitly enabled high-confidence action.
+          // This preserves full CRS execution and avoids unauthenticated IP-only bans.
+          const fingerprint = (sharedIntel.uploadEnabled ||
+            sharedIntel.autoApplyMode === "high_confidence_block")
+            ? sanitizeIntelSignal({
+                category, ruleId: hit.rule.id, pathTemplate: url.pathname,
+              }).sigHash
+            : "";
           if (sharedIntel.uploadEnabled) {
             sharedIntel.queueSignal({
               category,
               ruleId: hit.rule.id,
               pathTemplate: url.pathname,
-              confidence: 0.75,
-              actionHint: "observe",
+              confidence: 0.9,
+              actionHint: waf.mode === "block" ? "block" : "observe",
             });
+          }
+          if (!rateLimitExempt && sharedIntel.autoApplyMode === "high_confidence_block") {
+            const intelHit = sharedIntel.lookup(fingerprint);
+            if (intelHit?.action === "block") {
+              stats.blockedSharedIntel += 1;
+              emitEvent({
+                type: "shared_intel_block",
+                ip: clientIp, path: url.pathname, ruleId: hit.rule.id,
+                confidence: intelHit.confidence, sourcesCount: intelHit.sourcesCount,
+              }, requestContext);
+              return makeBlockedResponse(request, hit.status || 403, "shared_intel_blocked", "shared-intel");
+            }
           }
           if (waf.mode === "block") {
             if (!rateLimitExempt) {
