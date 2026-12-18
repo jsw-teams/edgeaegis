@@ -32,6 +32,7 @@ EdgeAegis 是零运行时第三方依赖的跨平台 Fetch API 应用防火墙�
    - 区分浏览器挑战流与 API 客户端签名流（`x-edgeaegis-ts`、`x-edgeaegis-nonce`、`x-edgeaegis-sig`）。
    - 提供 `nonJsPolicy`（`allow_observe`、`fallback_rate_limit`、`block`）与 `allowMachineClients` 配置。
    - 挑战通过仅适度缓解风险分并刷新 TTL，**绝不跳过完整 OWASP CRS 检测**。
+   - 浏览器挑战还必须提交 SHA-256 工作量证明（`browserWorkBits` 为 12–24，默认 12）。仅回传签名 Token 不能通过：客户端需同时传入 `x-edgeaegis-challenge` 和 `x-edgeaegis-proof`，使 `SHA256(token:proof)` 满足前导零位要求。此方式提高自动化成本，**不等于证明真人身份**。跨节点防重放存储必须实现原子 `replayStore.consumeIfAbsent(nonce, expiresAt)`。
 
 4. **CVE 虚拟补丁与自动规则更新（`src/virtual-patch.js`、`tools/sync-cve-patches.mjs`）**
    - 明确将虚拟补丁定位为临时缓解层（`temporaryMitigation: true`）。
