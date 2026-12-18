@@ -228,7 +228,7 @@ export async function createCrsWaf(
   const contexts = new WeakMap();
   // The compiled phase index is already built during SecLang compilation.
   // Check the relevant phase buckets directly rather than scanning every rule.
-  const hasExecutablePhase = (phase) => program.phaseInstructions.get(phase).some(
+  const hasExecutablePhase = (phase) => (program.phaseInstructions.get(phase) || []).some(
     (rule) => rule.type !== "marker" && rule.actions.phase === phase,
   );
   const inspectsResponseHeaders = hasExecutablePhase(3);
