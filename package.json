@@ -1,6 +1,6 @@
 {
   "name": "edgeaegis",
-  "version": "2026.12.26",
+  "version": "2026.12.27",
   "description": "Edge firewall and reverse proxy with the complete native SecLang and OWASP CRS engine.",
   "license": "Apache-2.0",
   "repository": {
@@ -52,7 +52,12 @@
     "LICENSE",
     "NOTICE",
     "esa.jsonc",
-    "tools/build-esa.mjs"
+    "tools/build-esa.mjs",
+    "tools/verify-adaptive-protection.mjs",
+    "tools/verify-adaptive-integration.mjs",
+    "tools/verify-reviewed-protection.mjs",
+    "tools/bench-defensive-baseline.mjs",
+    "tools/build-crs-prefilter-plans.mjs"
   ],
   "exports": {
     ".": "./src/index.js",
@@ -80,7 +85,9 @@
     "./adapters/edgeone": "./src/adapters/edgeone.js",
     "./adapters/vercel": "./src/adapters/vercel.js",
     "./adapters/netlify": "./src/adapters/netlify.js",
-    "./adapters/edge": "./src/adapters/generic-edge.js"
+    "./adapters/edge": "./src/adapters/generic-edge.js",
+    "./adaptive-protection": "./src/adaptive-protection.js",
+    "./reviewed-protection": "./src/reviewed-protection.js"
   },
   "scripts": {
     "dev": "node src/cli.js dev",
@@ -96,18 +103,19 @@
     "build:esa": "node tools/build-esa.mjs",
     "doctor": "node src/cli.js doctor",
     "bench": "node src/cli.js bench",
-    "build:crs": "node tools/clean-build.mjs && node ./node_modules/typescript/lib/tsc.js -p tsconfig.build.json && node tools/build-crs-bundle.mjs && node tools/copy-seclang-assets.mjs",
+    "build:crs": "node tools/clean-build.mjs && node ./node_modules/typescript/lib/tsc.js -p tsconfig.build.json && node tools/build-crs-bundle.mjs && node tools/build-crs-prefilter-plans.mjs && node ./node_modules/typescript/lib/tsc.js -p tsconfig.build.json && node tools/build-crs-prefilter-plans.mjs --check && node tools/copy-seclang-assets.mjs",
     "test:crs": "node tools/verify-full-crs.mjs",
     "test:security": "node tools/verify-security-mechanisms.mjs",
     "rules:sync": "npm run build:crs && node tools/sync-native-seclang.mjs",
     "cve:sync": "node tools/sync-cve-patches.mjs",
     "audit:runtime": "node tools/audit-runtime-dependencies.mjs",
-    "test": "npm run audit:runtime && npm run build:crs && npm run test:regex && npm run test:base64 && npm run test:form && npm run test:ip-groups && npm run test:security && npm run test:crs",
+    "test": "npm run audit:runtime && npm run test:adaptive && npm run build:crs && npm run test:regex && npm run test:base64 && npm run test:form && npm run test:ip-groups && npm run test:security && npm run test:crs",
     "test:regex": "node tools/verify-regex-prefilter.mjs",
     "test:base64": "node tools/verify-base64-transforms.mjs",
     "test:form": "node tools/verify-form-entries.mjs",
     "test:ip-groups": "node tools/verify-ip-groups.mjs",
-    "deploy:esa": "npm run build:esa && esa-cli deploy"
+    "deploy:esa": "npm run build:esa && esa-cli deploy",
+    "test:adaptive": "node tools/verify-adaptive-protection.mjs && node tools/verify-adaptive-integration.mjs && node tools/verify-reviewed-protection.mjs"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

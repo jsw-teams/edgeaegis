@@ -11,3 +11,5 @@ export { createProxyHandler, CircuitBreaker } from "./proxy.js";
 export { createEncryptedCache } from "./encrypted-cache.js";
 export { BoundedLRU, RateLimiter } from "./lru.js";
 export { startNodeServer } from "./server.js";
+export { createAdaptiveProtection } from "./adaptive-protection.js";
+export { createReviewedProtection, createReviewedPolicySnapshot, createReviewedRollbackSnapshot } from "./reviewed-protection.js";

@@ -18,6 +18,11 @@ export function createRouter(routes = []) {
       throw new RangeError("route.maxBodyBytes must be an integer from 1 to 1073741824");
     }
 
+    if (raw.adaptiveId !== undefined && (typeof raw.adaptiveId !== "string" ||
+        !/^[a-z][a-z0-9._-]{0,63}$/.test(raw.adaptiveId))) {
+      throw new TypeError("route.adaptiveId must be a configured lowercase identifier");
+    }
+
     let host = "";
     let pathPattern = raw.pattern.trim();
     if (!pathPattern.startsWith("/")) {
@@ -40,6 +45,7 @@ export function createRouter(routes = []) {
       prefix,
       isPrefix,
       target: raw.target,
+      adaptiveId: raw.adaptiveId,
       methods,
       preserveHost: Boolean(raw.preserveHost),
       stripPrefix: Boolean(raw.stripPrefix),

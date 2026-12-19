@@ -1,8 +1,7 @@
 import { asciiLower } from "./bytes.js";
+import { literalPrefilterPlanVersion, literalPrefilterEntries } from "./prefilter-plans.js";
 export function compileFastRegex(source, phraseFiles) {
-    const scoped = unwrapWholePatternFlags(source);
-    const scopedFlags = scoped ? /^\(\?([is]+):/.exec(source)?.[1] : undefined;
-    const prefilterSource = scoped && scopedFlags ? `(?${scopedFlags})${scoped.pattern}` : source;
+    const prefilterSource = normalizePrefilterSource(source);
     const native = compileNativeFastRegex(source, phraseFiles);
     if (native) {
         const literal = compileRequiredLiteralPrefilter(prefilterSource) ?? compilePrefixLiteralPrefilter(prefilterSource);
@@ -32,8 +31,58 @@ export function compileFastRegex(source, phraseFiles) {
     }
     return compileRequiredLiteralPrefilter(prefilterSource) ?? compilePrefixLiteralPrefilter(prefilterSource);
 }
-/** Derive a necessary literal witness from ordinary regex structure; unknown syntax fails open. */
+function normalizePrefilterSource(source) {
+    const scoped = unwrapWholePatternFlags(source);
+    const scopedFlags = scoped ? /^\(\?([is]+):/.exec(source)?.[1] : undefined;
+    return scoped && scopedFlags ? `(?${scopedFlags})${scoped.pattern}` : source;
+}
+export const PREFILTER_PLAN_VERSION = 1;
+const generatedPlans = literalPrefilterPlanVersion === PREFILTER_PLAN_VERSION
+    ? new Map(literalPrefilterEntries)
+    : undefined;
+function readPreparedPlan(source) {
+    const raw = generatedPlans?.get(source);
+    if (typeof raw !== "object" || raw === null)
+        return undefined;
+    const value = raw;
+    const validTerm = (term) => typeof term === "string" && term.length > 0 && term.length <= 32768;
+    if (typeof value.caseless !== "boolean" || !Array.isArray(value.searchTerms) ||
+        !value.searchTerms.length || value.searchTerms.length > 32768 ||
+        !value.searchTerms.every(validTerm))
+        return undefined;
+    if (value.searchGroups !== undefined &&
+        (!Array.isArray(value.searchGroups) || !value.searchGroups.length ||
+            value.searchGroups.length > 8 || value.searchGroups.some(group => !Array.isArray(group) || !group.length || !group.every((term) => validTerm(term)))))
+        return undefined;
+    const known = new Set(value.searchTerms);
+    if (value.searchGroups?.some(group => group.some((term) => !known.has(term))))
+        return undefined;
+    if (value.caseless && value.searchTerms.some(term => term !== term.toLowerCase()))
+        return undefined;
+    return { caseless: value.caseless, searchTerms: value.searchTerms, searchGroups: value.searchGroups };
+}
+export function describeFastRegexRequiredLiteralPlan(source) {
+    const exactSource = normalizePrefilterSource(source);
+    const plan = describeRequiredLiteralPrefilter(exactSource);
+    if (!plan || plan.searchTerms.map(escapeRegexLiteral).join("|").length > 32768)
+        return undefined;
+    return { source: exactSource, plan };
+}
+export function readFastRegexPreparedLiteralPlan(source) {
+    return readPreparedPlan(normalizePrefilterSource(source));
+}
 function compileRequiredLiteralPrefilter(source) {
+    const cached = readPreparedPlan(source);
+    if (cached) {
+        const matcher = buildRequiredLiteralPrefilter(cached);
+        if (matcher)
+            return matcher;
+    }
+    const fallback = describeRequiredLiteralPrefilter(source);
+    return fallback ? buildRequiredLiteralPrefilter(fallback) : undefined;
+}
+/** Derive a necessary literal witness from ordinary regex structure; unknown syntax fails open. */
+function describeRequiredLiteralPrefilter(source) {
     if (source.length > 65536 ||
         /[^\x00-\x7f]/.test(source) ||
         source.includes("(?#"))
@@ -557,6 +606,10 @@ function compileRequiredLiteralPrefilter(source) {
     const searchGroups = selectedGroups.length
         ? selectedGroups.map((group) => [...new Set(group.map((token) => caseless ? token.toLowerCase() : token))])
         : undefined;
+    return { caseless, searchTerms, searchGroups };
+}
+function buildRequiredLiteralPrefilter(plan) {
+    const { caseless, searchTerms, searchGroups } = plan;
     const alternatives = searchTerms
         .map(escapeRegexLiteral)
         .join("|");

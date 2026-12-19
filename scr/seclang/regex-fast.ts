@@ -1,4 +1,5 @@
 import { asciiLower } from "./bytes.js";
+import { literalPrefilterPlanVersion, literalPrefilterEntries } from "./prefilter-plans.js";
 
 /**
  * Compile a conservative PCRE2 subset to a native RegExp for boolean checks.
@@ -28,10 +29,7 @@ export function compileFastRegex(
   source: string,
   phraseFiles?: Record<string, string[]>,
 ): FastRegex | undefined {
-  const scoped = unwrapWholePatternFlags(source);
-  const scopedFlags = scoped ? /^\(\?([is]+):/.exec(source)?.[1] : undefined;
-  const prefilterSource =
-    scoped && scopedFlags ? `(?${scopedFlags})${scoped.pattern}` : source;
+  const prefilterSource = normalizePrefilterSource(source);
   const native = compileNativeFastRegex(source, phraseFiles);
   if (native) {
     const literal =
@@ -60,6 +58,12 @@ export function compileFastRegex(
   return compileRequiredLiteralPrefilter(prefilterSource) ?? compilePrefixLiteralPrefilter(prefilterSource);
 }
 
+function normalizePrefilterSource(source: string): string {
+  const scoped = unwrapWholePatternFlags(source);
+  const scopedFlags = scoped ? /^\(\?([is]+):/.exec(source)?.[1] : undefined;
+  return scoped && scopedFlags ? `(?${scopedFlags})${scoped.pattern}` : source;
+}
+
 type RegexLiteralCondition = {
   exact?: string | undefined;
   required?: string[] | undefined;
@@ -68,8 +72,58 @@ type RegexLiteralCondition = {
   suffix?: string;
 };
 
-/** Derive a necessary literal witness from ordinary regex structure; unknown syntax fails open. */
+type RequiredLiteralPlan = {
+  caseless: boolean;
+  searchTerms: readonly string[];
+  searchGroups: readonly (readonly string[])[] | undefined;
+};
+
+export const PREFILTER_PLAN_VERSION = 1;
+const generatedPlans = literalPrefilterPlanVersion === PREFILTER_PLAN_VERSION
+  ? new Map(literalPrefilterEntries)
+  : undefined;
+
+function readPreparedPlan(source: string): RequiredLiteralPlan | undefined {
+  const raw = generatedPlans?.get(source);
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const value = raw as Partial<RequiredLiteralPlan>;
+  const validTerm = (term: unknown): term is string =>
+    typeof term === "string" && term.length > 0 && term.length <= 32768;
+  if (typeof value.caseless !== "boolean" || !Array.isArray(value.searchTerms) ||
+      !value.searchTerms.length || value.searchTerms.length > 32768 ||
+      !value.searchTerms.every(validTerm)) return undefined;
+  if (value.searchGroups !== undefined &&
+      (!Array.isArray(value.searchGroups) || !value.searchGroups.length ||
+       value.searchGroups.length > 8 || value.searchGroups.some(group =>
+         !Array.isArray(group) || !group.length || !group.every((term: unknown) => validTerm(term))))) return undefined;
+  const known = new Set(value.searchTerms);
+  if (value.searchGroups?.some(group => group.some((term: string) => !known.has(term)))) return undefined;
+  if (value.caseless && value.searchTerms.some(term => term !== term.toLowerCase())) return undefined;
+  return { caseless: value.caseless, searchTerms: value.searchTerms, searchGroups: value.searchGroups };
+}
+
+export function describeFastRegexRequiredLiteralPlan(source: string): { source: string; plan: RequiredLiteralPlan } | undefined {
+  const exactSource = normalizePrefilterSource(source);
+  const plan = describeRequiredLiteralPrefilter(exactSource);
+  if (!plan || plan.searchTerms.map(escapeRegexLiteral).join("|").length > 32768) return undefined;
+  return { source: exactSource, plan };
+}
+
+export function readFastRegexPreparedLiteralPlan(source: string): RequiredLiteralPlan | undefined {
+  return readPreparedPlan(normalizePrefilterSource(source));
+}
+
 function compileRequiredLiteralPrefilter(source: string): FastRegex | undefined {
+  const cached = readPreparedPlan(source);
+  if (cached) {
+    const matcher = buildRequiredLiteralPrefilter(cached);
+    if (matcher) return matcher;
+  }
+  const fallback = describeRequiredLiteralPrefilter(source);
+  return fallback ? buildRequiredLiteralPrefilter(fallback) : undefined;
+}
+/** Derive a necessary literal witness from ordinary regex structure; unknown syntax fails open. */
+function describeRequiredLiteralPrefilter(source: string): RequiredLiteralPlan | undefined {
   if (
     source.length > 65536 ||
     /[^\x00-\x7f]/.test(source) ||
@@ -561,6 +615,11 @@ function compileRequiredLiteralPrefilter(source: string): FastRegex | undefined 
       caseless ? token.toLowerCase() : token,
     ))])
     : undefined;
+  return { caseless, searchTerms, searchGroups };
+}
+
+function buildRequiredLiteralPrefilter(plan: RequiredLiteralPlan): FastRegex | undefined {
+  const { caseless, searchTerms, searchGroups } = plan;
   const alternatives = searchTerms
     .map(escapeRegexLiteral)
     .join("|");
