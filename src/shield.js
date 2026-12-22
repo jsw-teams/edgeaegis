@@ -15,8 +15,11 @@ import { createRouter } from "./router.js";
 import { createProxyHandler } from "./proxy.js";
 import { createErrorPageResponse, validateErrorPage } from "./error-pages.js";
 import { compileIpGroups } from "./ip-groups.js";
+import { createFunctionContext } from "./function-registry.js";
 
 const UTF8_DECODER = new TextDecoder();
+const NOOP = () => {};
+const NATIVE_RULE_ID = /^seclang-\d{1,12}$/;
 
 export function createShield(config = {}, runtime = {}) {
   const limits = {
@@ -48,11 +51,38 @@ export function createShield(config = {}, runtime = {}) {
     : config.waf || {};
   const waf = createWafEngine(lightWafConfig);
   const wafInspector = crsEnabled ? runtime.wafInspector : null;
+  const crsCustomRules = wafInspector ? config.waf?.customRules : undefined;
+  const hasCrsCustomRules = Boolean(crsCustomRules?.length);
+  const hasCustomBodyRules = Boolean(crsCustomRules?.some((rule) => rule?.target === "body"));
+  const hasCustomHeaderRules = Boolean(crsCustomRules?.some((rule) => rule?.target === "headers"));
   if (config.waf?.engine === "crs" && typeof wafInspector?.inspect !== "function")
     throw new Error("CRS mode was requested, but this adapter did not load a CRS inspector");
   if (config.waf?.engine === "crs" && config.waf.enabled === false)
     throw new Error("CRS mode cannot be disabled in a production shield");
-  const router = createRouter(config.routes || []);
+  const reviewed = runtime.reviewedProtection;
+  if (reviewed != null && typeof reviewed.check !== "function") {
+    throw new TypeError("runtime.reviewedProtection requires check()");
+  }
+  const adaptive = runtime.adaptiveProtection;
+  if (adaptive != null && (typeof adaptive.observe !== "function" || typeof adaptive.evaluate !== "function")) {
+    throw new TypeError("runtime.adaptiveProtection requires observe() and evaluate()");
+  }
+  const adaptiveEnabled = runtime.adaptiveProtectionEnabled;
+  if (adaptiveEnabled != null && typeof adaptiveEnabled !== "function") {
+    throw new TypeError("runtime.adaptiveProtectionEnabled must be a function");
+  }
+  const adaptiveEnforcementEnabled = runtime.adaptiveEnforcementEnabled;
+  if (adaptiveEnforcementEnabled != null && typeof adaptiveEnforcementEnabled !== "function") {
+    throw new TypeError("runtime.adaptiveEnforcementEnabled must be a function");
+  }
+  const onAdaptiveReport = typeof runtime.onAdaptiveReport === "function" ? runtime.onAdaptiveReport : null;
+  const reportedAdaptiveEvidence = new Set();
+  const router = createRouter(config.routes || [], {
+    connectTimeoutMs: limits.upstreamTimeoutMs,
+    sendTimeoutMs: limits.upstreamTimeoutMs,
+    readTimeoutMs: limits.upstreamTimeoutMs,
+    ...(config.proxy || {}),
+  }, { autoAdaptiveIds: runtime.autoAdaptiveIds === true });
   const proxy = createProxyHandler({
     timeoutMs: limits.upstreamTimeoutMs,
     ...(config.circuitBreaker || {}),
@@ -84,6 +114,49 @@ export function createShield(config = {}, runtime = {}) {
     }
   }
 
+  function observeAdaptive(routeId, outcome, ruleId, clientIp, runtimeContext) {
+    if (!adaptive || !routeId) return;
+    try {
+      // The observer receives only configured IDs and a classified outcome; never request data.
+      adaptive.observe({ routeId, outcome, ruleId });
+      if (outcome === "accepted" && typeof adaptive.observeClient === "function") {
+        // The collector keeps this identity only in a bounded, isolate-local map.
+        adaptive.observeClient({ routeId, clientIp });
+      }
+      if (onAdaptiveReport) {
+        for (const report of adaptive.evaluate(routeId)) {
+          if ((!report.reviewSuggested && !report.anomalyDetected) || !report.evidenceId || reportedAdaptiveEvidence.has(report.evidenceId)) continue;
+          if (reportedAdaptiveEvidence.size >= 512)
+            reportedAdaptiveEvidence.delete(reportedAdaptiveEvidence.values().next().value);
+          reportedAdaptiveEvidence.add(report.evidenceId);
+          try {
+            onAdaptiveReport(report, {
+              env: runtimeContext?.env,
+              executionContext: runtimeContext?.ctx,
+            });
+          } catch { /* Reporting is observational and cannot change the request. */ }
+        }
+      }
+    } catch {
+      // Optional observer failures never affect local inspection or the response.
+    }
+  }
+
+  function getAdaptiveRouteId(routeId, env) {
+    if (!adaptive || !routeId) return undefined;
+    try {
+      return !adaptiveEnabled || adaptiveEnabled(env) === true ? routeId : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function shouldEnforceAdaptive(env) {
+    if (!adaptiveEnforcementEnabled) return true;
+    try { return adaptiveEnforcementEnabled(env) === true; }
+    catch { return false; }
+  }
+
   function safeEventEnv(env) {
     const selected = Object.create(null);
     if (!env || !eventEnvBindings.size) return selected;
@@ -100,6 +173,8 @@ export function createShield(config = {}, runtime = {}) {
     blockedWaf: 0,
     blockedIpGroups: 0,
     blockedRateLimit: 0,
+    blockedReviewed: 0,
+    blockedAdaptive: 0,
     rejectedOverload: 0,
     proxied: 0,
     functionCalls: 0
@@ -207,7 +282,7 @@ export function createShield(config = {}, runtime = {}) {
     }
   }
 
-  async function finalizeResponse(request, response, { clientIp, path, skipWaf, requestContext }) {
+  async function finalizeResponse(request, response, { clientIp, path, skipWaf, requestContext, adaptiveRouteId, runtimeContext }) {
     if (response.status === 101) return response;
     if (!skipWaf && waf.enabled && wafInspector?.inspectResponse) {
       const hit = await wafInspector.inspectResponse({
@@ -226,6 +301,7 @@ export function createShield(config = {}, runtime = {}) {
         return overload;
       }
       if (hit) {
+        adaptiveRouteId = undefined;
         stats.blockedWaf += 1;
         emitEvent({
             type: "waf_hit",
@@ -251,12 +327,15 @@ export function createShield(config = {}, runtime = {}) {
       const safeStatus = response.status === 503 || response.status === 504 ? response.status : 502;
       return makeErrorResponse(request, safeStatus, "upstream_error");
     }
+    if (adaptiveRouteId && ((response.status >= 200 && response.status < 300) || response.status === 304)) {
+      observeAdaptive(adaptiveRouteId, "accepted", undefined, clientIp, runtimeContext);
+    }
     return applySecurityHeaders(response);
   }
 
   async function handle(request, ctx = {}) {
     stats.totalRequests += 1;
-    const requestContext = {
+    const requestContext = onEvent ? {
       // Runtime secrets are not observable by event subscribers. Platforms
       // may explicitly allowlist non-secret bindings such as a service binding.
       env: safeEventEnv(ctx.env),
@@ -265,7 +344,7 @@ export function createShield(config = {}, runtime = {}) {
       requestId: ctx.requestId,
       method: request.method,
       clientIp: ctx.clientIp || "",
-    };
+    } : undefined;
 
     // 1. 高并发背压保护
     if (activeRequests >= limits.maxConcurrentRequests) {
@@ -276,7 +355,7 @@ export function createShield(config = {}, runtime = {}) {
     }
 
     activeRequests += 1;
-    let releaseBodyReservation = () => {};
+    let releaseBodyReservation = NOOP;
     try {
       // 2. URL 与 Host 边界检查
       if (request.url.length > limits.maxUrlLength) {
@@ -338,32 +417,42 @@ export function createShield(config = {}, runtime = {}) {
 
       // 6. WAF 检测。完整 CRS 不受限流白名单影响。
       let bodyBytes;
+      const adaptiveEligible = (adaptive || reviewed) && route.adaptiveId && wafInspector && !skipWaf && waf.mode === "block" &&
+        (!request.body || (route.bodyInspection !== "passthrough" && waf.inspectBody)) &&
+        request.method !== "OPTIONS" && !rateLimitExempt;
+      let adaptiveRouteId = adaptiveEligible ? getAdaptiveRouteId(route.adaptiveId, ctx.env) : undefined;
+      // Neither review nor observation applies to uninspected routes, exemptions or preflight.
+      const hasBody = request.method !== "GET" && request.method !== "HEAD";
+      const inspectRequestBody = hasBody && !skipWaf && waf.enabled && waf.inspectBody && route.bodyInspection !== "passthrough";
+      const bufferForProxy = hasBody && route.proxy.requestBuffering === "on";
+      if (inspectRequestBody || bufferForProxy) {
+        let lightInspectionLimit = routeMaxBodyBytes;
+        if (inspectRequestBody && !wafInspector)
+          lightInspectionLimit = Math.min(routeMaxBodyBytes, waf.maxInspectBodyBytes);
+        const declaredLength = Number(request.headers.get("content-length"));
+        if (inspectRequestBody && !wafInspector && Number.isFinite(declaredLength) && declaredLength > lightInspectionLimit) {
+          cancelBody(request.body);
+          return makeErrorResponse(request, 413, "body_inspection_limit");
+        }
+        const buffered = await readBoundedBody(request, lightInspectionLimit);
+        if (buffered.error === "payload_too_large") {
+          const reason = inspectRequestBody && !wafInspector && lightInspectionLimit < routeMaxBodyBytes
+            ? "body_inspection_limit"
+            : "payload_too_large";
+          return makeErrorResponse(request, 413, reason);
+        }
+        if (buffered.error === "body_buffer_budget") {
+          stats.rejectedOverload += 1;
+          const response = makeErrorResponse(request, 503, "body_buffer_capacity");
+          response.headers.set("retry-after", "1");
+          return response;
+        }
+        bodyBytes = buffered.bytes;
+        releaseBodyReservation = buffered.release;
+      }
       if (!skipWaf && waf.enabled) {
         let bodyText = "";
-        const hasBody = request.method !== "GET" && request.method !== "HEAD";
-        const inspectRequestBody = hasBody && waf.inspectBody && route.bodyInspection !== "passthrough";
-        if (inspectRequestBody) {
-          const lightInspectionLimit = wafInspector ? routeMaxBodyBytes : Math.min(routeMaxBodyBytes, waf.maxInspectBodyBytes);
-          const declaredLength = Number(request.headers.get("content-length"));
-          if (!wafInspector && Number.isFinite(declaredLength) && declaredLength > lightInspectionLimit) {
-            cancelBody(request.body);
-            return makeErrorResponse(request, 413, "body_inspection_limit");
-          }
-          const buffered = await readBoundedBody(request, lightInspectionLimit);
-          if (buffered.error === "payload_too_large") {
-            const reason = !wafInspector && lightInspectionLimit < limits.maxBodyBytes
-              ? "body_inspection_limit"
-              : "payload_too_large";
-            return makeErrorResponse(request, 413, reason);
-          }
-          if (buffered.error === "body_buffer_budget") {
-            stats.rejectedOverload += 1;
-            const response = makeErrorResponse(request, 503, "body_buffer_capacity");
-            response.headers.set("retry-after", "1");
-            return response;
-          }
-          bodyBytes = buffered.bytes;
-          releaseBodyReservation = buffered.release;
+        if (inspectRequestBody && bodyBytes) {
           // CRS consumes the original bounded bytes so its JSON, XML, form, and
           // multipart processors see the complete accepted body without an
           // additional UTF-8 decode or the legacy 64 KiB light-engine cap.
@@ -373,7 +462,7 @@ export function createShield(config = {}, runtime = {}) {
         }
 
         const inspection = wafInspector
-          ? { request, bodyBytes, clientIp, inspectBody: route.bodyInspection !== "passthrough" }
+          ? { request, bodyBytes, clientIp, inspectBody: waf.inspectBody && route.bodyInspection !== "passthrough" }
           : {
               pathname: url.pathname,
               search: url.search,
@@ -387,9 +476,9 @@ export function createShield(config = {}, runtime = {}) {
                 : undefined
             };
         let hit = wafInspector ? wafInspector.inspect(inspection) : waf.inspect(inspection);
-        if (!hit && wafInspector && config.waf?.customRules?.length) {
-          const hasCustomBodyRules = config.waf.customRules.some((rule) => rule?.target === "body");
-          const hasCustomHeaderRules = config.waf.customRules.some((rule) => rule?.target === "headers");
+        const confirmedInbound = Boolean(wafInspector && hit && !rateLimitExempt && waf.mode === "block" &&
+          (hit.status ?? 403) === 403 && NATIVE_RULE_ID.test(hit.rule.id));
+        if (!hit && hasCrsCustomRules) {
           const customBodyText = hasCustomBodyRules && bodyBytes
             ? UTF8_DECODER.decode(bodyBytes)
             : "";
@@ -405,6 +494,8 @@ export function createShield(config = {}, runtime = {}) {
         }
 
         if (hit) {
+          if (confirmedInbound) observeAdaptive(adaptiveRouteId, "confirmed", hit.rule.id, clientIp, ctx);
+          adaptiveRouteId = undefined;
           stats.blockedWaf += 1;
           emitEvent({
               type: "waf_hit",
@@ -413,6 +504,7 @@ export function createShield(config = {}, runtime = {}) {
               path: url.pathname,
               ruleId: hit.rule.id,
               target: hit.target,
+              confirmedInbound,
             }, requestContext);
           if (waf.mode === "block") {
             rateLimiter.recordAttack(clientIp);
@@ -422,30 +514,69 @@ export function createShield(config = {}, runtime = {}) {
       }
 
       // 7. 分发目标：本地业务函数 vs 上游反向代理
+      let reviewedPolicyApplied = false;
+      if (reviewed && adaptiveEligible &&
+          (ctx.env?.EDGEAEGIS_L2_MODE === undefined || ctx.env.EDGEAEGIS_L2_MODE === "enforce")) {
+        let decision;
+        try { decision = reviewed.check({ routeId: route.adaptiveId, clientIp, env: ctx.env }); }
+        catch { /* An optional control-plane effect cannot weaken the existing policy or force an outage. */ }
+        reviewedPolicyApplied = decision?.policyApplied === true;
+        if (decision?.allowed === false && Number.isSafeInteger(decision.retryAfter) &&
+            decision.retryAfter >= 1 && decision.retryAfter <= 3600) {
+          stats.blockedReviewed += 1;
+          emitEvent({
+            type: "adaptive_limit",
+            routeId: route.adaptiveId,
+            ...(decision.evidenceId ? { evidenceId: decision.evidenceId } : {}),
+            status: 429,
+          }, requestContext);
+          return makeBlockedResponse(request, 429, "adaptive_rate_exceeded", "adaptive-reviewed", decision.retryAfter);
+        }
+      }
+      if (!reviewedPolicyApplied && adaptive && typeof adaptive.check === "function" && adaptiveRouteId &&
+          shouldEnforceAdaptive(ctx.env)) {
+        let decision;
+        try { decision = adaptive.check({ routeId: adaptiveRouteId, clientIp }); }
+        catch { /* The learning limiter is bounded and observational failures never weaken the CRS path. */ }
+        if (decision?.allowed === false && Number.isSafeInteger(decision.retryAfter) &&
+            decision.retryAfter >= 1 && decision.retryAfter <= 3600) {
+          stats.blockedAdaptive += 1;
+          emitEvent({
+            type: "adaptive_limit",
+            routeId: adaptiveRouteId,
+            ...(decision.evidenceId ? { evidenceId: decision.evidenceId } : {}),
+            status: 429,
+          }, requestContext);
+          return makeBlockedResponse(request, 429, "adaptive_rate_exceeded", "adaptive-l2", decision.retryAfter);
+        }
+      }
+
       if (route.target.startsWith("function:")) {
         stats.functionCalls += 1;
         const fnName = route.target.slice("function:".length);
-        const fn = functions[fnName];
-        if (!fn) {
-          return makeErrorResponse(request, 500, "function_not_found");
-        }
+        const fn = Object.hasOwn(functions, fnName) ? functions[fnName] : undefined;
+        if (typeof fn !== "function") return makeErrorResponse(request, 500, "function_not_found");
         const functionRequest = bodyBytes === undefined ? request : new Request(request, { body: bodyBytes });
-        const res = await fn(functionRequest, {
+        const functionContext = createFunctionContext(route, {
+          env: ctx.env,
+          executionContext: ctx.ctx,
           url,
           clientIp,
-          stats,
-          env: ctx.env || {},
-          ctx: ctx.ctx,
           rayId: ctx.rayId,
           requestId: ctx.requestId,
           method: request.method,
+          signal: request.signal,
         });
-        return finalizeResponse(request, res, { clientIp, path: url.pathname, skipWaf, requestContext });
+        const res = await fn(functionRequest, Object.freeze({
+          ...functionContext,
+          stats: Object.freeze({ ...stats }),
+        }));
+        return finalizeResponse(request, res, { clientIp, path: url.pathname, skipWaf, requestContext, adaptiveRouteId, runtimeContext: ctx });
       }
 
       stats.proxied += 1;
-      const proxiedRes = await proxy(request, url, route, bodyBytes);
-      return finalizeResponse(request, proxiedRes, { clientIp, path: url.pathname, skipWaf, requestContext });
+      const proxiedRes = await proxy(request, url, route, bodyBytes, { clientIp });
+      return finalizeResponse(request, proxiedRes, { clientIp, path: url.pathname, skipWaf, requestContext, adaptiveRouteId, runtimeContext: ctx });
     } catch (error) {
       let path = "/";
       try { path = new URL(request.url).pathname; } catch { /* Keep the safe fallback path. */ }
@@ -463,6 +594,7 @@ export function createShield(config = {}, runtime = {}) {
 
   return {
     handle,
-    getStats: () => ({ ...stats, activeRequests, bufferedBodyBytes, trackedIps: rateLimiter.trackedCount })
+    getStats: () => ({ ...stats, activeRequests, bufferedBodyBytes, trackedIps: rateLimiter.trackedCount }),
+    getAdaptiveReport: () => adaptive?.evaluate?.() ?? [],
   };
 }

@@ -1,79 +1,63 @@
-# EdgeAegis build and deployment
+# Build and deploy
 
-EdgeAegis provides a lightweight Fetch API shield by default. The full native SecLang/OWASP CRS engine is an explicit option because it includes a verified rules bundle and WASM backends.
+The platform handlers use the complete SecLang/OWASP CRS engine and the same shared firewall runtime. The platform adapters only supply a runtime-compatible CRS loader, trusted client IP, environment bindings, and request context.
 
-## Local build
+## Platform profiles
 
-Use Node.js 18.18 or newer for the lightweight server. The CRS engine needs Node.js 20.19 or newer; building a Cloudflare worker with Wrangler needs Node.js 22.12 or newer.
+| Platform | Runtime entry | Execution notes |
+| --- | --- | --- |
+| Cloudflare Workers Free | `src/adapters/cloudflare.js` | Full CRS runs in the Worker isolate under the [10 ms CPU limit](https://developers.cloudflare.com/workers/platform/limits/). The adapter does not add a smaller body limit or relax CRS coverage. |
+| Netlify Edge | `src/adapters/netlify.js` | Deno Edge Function with a [50 ms CPU allowance](https://docs.netlify.com/build/edge-functions/limits/) per request. Set environment variables in Netlify's Functions scope; the adapter reads them from [`Netlify.env`](https://docs.netlify.com/build/edge-functions/api/#netlifyenv). |
+| Vercel | `src/adapters/vercel.js` | Node.js Function using the Node CRS loader. Vercel Node Functions on Fluid compute have a [300 second default duration](https://vercel.com/docs/functions/configuring-functions/duration); monitor active CPU separately from I/O duration. |
+| Alibaba ESA Pages | `src/adapters/esa.js` | ESA Edge Function using the Fetch/V8 runtime and full CRS. Current Edge Functions allow [100 ms CPU per request](https://help.aliyun.com/en/edge-security-acceleration/esa/user-guide/edge-function). |
+| Tencent EdgeOne | `src/adapters/edgeone.js` | EdgeOne Pages Edge Function using the Fetch/V8 runtime and full CRS. The documented per-invocation CPU slice is [200 ms](https://pages.edgeone.ai/document/edge-functions). |
+
+Provider limits and plans change. Confirm the target account's current quota and production CPU metrics before rollout. The local benchmark reports Windows/Node results only; it does not certify an edge provider's CPU budget.
+
+## Cloudflare Workers
+
+`wrangler.jsonc` points directly at the complete CRS adapter:
+
+```sh
+npm run build:crs:cloudflare
+npm run deploy
+```
+
+All CRS rules remain loaded, and request/response inspection remains enabled. The repository's local Node benchmark does not establish that the Worker Free CPU ceiling can contain every complete inspection; optimize the shared execution path and validate with Worker CPU profiles before claiming that guarantee.
+
+## Build commands
 
 ```sh
 npm install
 npm run doctor
-npm test
-npm run build cloudflare
-```
-
-The platform build writes a worker entry under `dist/<platform>/` and standalone `errors/403.html`, `errors/404.html`, and `errors/5xx.html` pages. The generated worker embeds the trusted page source, so error handling stays self-contained at runtime.
-
-Cloudflare, ESA, and EdgeOne builds share the lightweight WAF and compile `ipGroups` into the function bundle. Use the matching target so the adapter reads the platform's trusted client-IP header:
-
-```sh
 npm run build:cloudflare
+npm run build:netlify
+npm run build:vercel
 npm run build:esa
 npm run build:edgeone
 ```
 
-The entry points are `dist/cloudflare/worker.js`, `dist/esa/worker.js`, and `dist/edgeone/worker.js`. ESA must have the `ali-real-client-ip` Managed Conversion request header enabled; without a trusted platform address, IP-group checks cannot identify the visitor. Do not substitute arbitrary `X-Real-IP` or `X-Forwarded-For` headers.
+Netlify's build emits a self-contained Deno-compatible edge bundle and embeds the local WebAssembly modules. Cloudflare, ESA, and EdgeOne use the shared Fetch runtime adapter and embedded CRS assets. Vercel uses Node.js and reads the checked-in CRS/WASM files through the Node loader.
 
-## Cloudflare Workers
+No environment variable is required for the default full CRS firewall, proxy settings, or automatic L2 protection. Netlify runtime variables, if used for observe/off mode or explicit policy, must have Functions scope and a new deploy after changing them. Other platform entries read optional mode/policy bindings through their normal runtime environment interfaces.
 
-The normal configuration uses the lightweight adapter and text modules for the editable `respond/*.html` files:
+## L0/L1/L2 rollout
 
-```sh
-npx wrangler deploy --config wrangler.jsonc
-```
+1. Deploy the full CRS adapter. All routes get stable learning IDs automatically (the built-in health route is excluded).
+2. L2 learns and L0 applies the derived token bucket automatically after the training gate. Read `edgeaegis_l2_review` reports in platform function logs.
+3. Use `EDGEAEGIS_L2_MODE=observe` to turn off the adaptive limit temporarily while retaining learning/reporting. Use `off` for a complete L2 rollback. L0's existing rate limiter and full CRS remain active.
+4. If a route needs a fixed operator-defined cap, set a versioned `EDGEAEGIS_L2_POLICY` with `EDGEAEGIS_L2_MODE=enforce`; that policy takes precedence over the automatic learned cap for the route.
 
-To use full CRS inspection, build and deploy the CRS-specific adapter:
+The explicit policy is time-limited to at most 15 minutes and versions must increase monotonically. An empty policy list at a newer version removes all explicit caps and restores automatic learning. Details and schema: [Adaptive Protection](ADAPTIVE-PROTECTION.md).
 
-```sh
-npm run build:crs:cloudflare
-npx wrangler deploy --config wrangler-crs.jsonc
-```
+## NGINX/OpenResty-aligned proxy configuration
 
-The CRS adapter compiles the bundled SecLang rules, PCRE2, and libinjection modules during worker build. Response body inspection is bounded per response by `waf.crs.maxResponseBytes` and shares the `limits.maxBufferedBodyBytes` per-instance budget with request inspection. If aggregate buffers are full, the request receives a retryable 503 instead of buffering past the configured cap.
+Configure common NGINX-style upstream settings in `aegis.config.js` under `proxy`; override on an individual route with `route.proxy`. Supported controls include connection/send/read timeouts, request and response buffering, forwarded headers, host preservation, request/response header edits, redirects, multiple upstreams, retry status codes, and circuit breaking. See the configuration reference in [Adaptive Protection](ADAPTIVE-PROTECTION.md).
 
-## Node.js and VPS
-
-```sh
-HOST=127.0.0.1 PORT=8787 npm run start
-```
-
-The Node CLI reads static pages from `respond/` at startup. Set `waf.engine: "crs"` in `aegis.config.js` to load the full rule bundle. Keep TLS termination and verified client-IP forwarding at a trusted reverse proxy; do not trust arbitrary client-supplied IP headers.
-
-## Vercel, Netlify, EdgeOne, and ESA
-
-Use the adapter and deployment configuration already configured for the target project. The common lightweight shield runs on all adapters. To customize error HTML directly in those adapters, set trusted complete HTML strings in `aegis.config.js`:
-
-```js
-errorPages: {
-  "403": "<!doctype html><html lang=\"zh-CN\"><body><h1>访问受限</h1></body></html>",
-  "404": "<!doctype html><html lang=\"zh-CN\"><body><h1>页面不存在</h1></body></html>",
-  "5xx": "<!doctype html><html lang=\"zh-CN\"><body><h1>服务暂不可用</h1></body></html>"
-}
-```
-
-Edit `respond/` and use the generated worker build when the deployment flow bundles local static files. All configured error pages are checked as complete HTML smaller than 256 KiB. API clients continue to receive JSON.
-
-For Cloudflare Workers Free, ESA Free, and EdgeOne Free functions, keep the lightweight engine and bounded local IP groups. Do not enable the CRS/WASM profile on these small CPU budgets without a separate measurement on the provider runtime. EdgeAegis does not require the premium native IP-group feature for its own checks.
+Fetch runtimes stream response bodies when `responseBuffering` is off. They do not provide NGINX disk temporary files, arbitrary TCP proxying, or OpenResty cosockets. All in-memory buffering has an explicit byte cap.
 
 ## Rule updates
 
-The upstream registry is `rules/seclang-upstreams.json`. A manual update is:
+The upstream registry is `rules/seclang-upstreams.json`; CRS resolves from the upstream `latest` release tag and pins the resulting commit plus file hashes in the bundle. The scheduled GitHub workflow checks daily, downloads and hash-verifies the new release, strictly validates full CRS, then opens or refreshes an update pull request. `npm run rules:sync` runs the same sync manually. Merging the generated bundle and deploying a new version loads the update.
 
-```sh
-npm run rules:sync
-npm test
-npm run build:crs:cloudflare
-```
-
-Rule synchronization is manual; there is no scheduled workflow that changes the bundle. `npm run rules:sync` rebuilds the local verifier before fetching upstream rules, then retries transient failures with a timeout and bounded backoff, verifies Git blob and SHA-256 checksums, compiles every source SecLang statement in strict mode, checks common inbound and outbound attacks, differentially checks regex prefilters against PCRE2, and requires a 10 KiB form-request p95 below 10 ms before replacing the bundle. The remaining commands run the full test suite and a Cloudflare dry run. When a release change is pushed to `main`, `publish.yml` runs the verification and publishes the package through npm trusted publishing.
+For an upstream WAF control API, set `upstreamWafApi.endpoint` in `aegis.config.js` and store its bearer token as `EDGEAEGIS_UPSTREAM_WAF_TOKEN` in the target platform's secret store. The API receives aggregated L2 evidence asynchronously and may return a versioned policy for local L0 enforcement; see [the API contract](ADAPTIVE-PROTECTION.md#上游-waf-api-联动). The setting is optional, and local complete CRS protection works with the default empty endpoint.

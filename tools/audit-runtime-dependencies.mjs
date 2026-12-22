@@ -7,11 +7,15 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const manifest = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
 const errors = [];
 const dependencyFields = ["dependencies", "optionalDependencies", "peerDependencies", "bundledDependencies"];
+const allowedDependencies = new Set(["@vercel/functions"]);
 
 for (const field of dependencyFields) {
   const entries = manifest[field];
   if (Array.isArray(entries) ? entries.length : entries && Object.keys(entries).length) {
-    errors.push(`${field} must be empty for the production package`);
+    const names = Array.isArray(entries) ? entries : Object.keys(entries);
+    if (!new Set(["dependencies", "optionalDependencies"]).has(field) ||
+        names.some((name) => !allowedDependencies.has(name)))
+      errors.push(`${field} may contain only the Vercel lifecycle helper as a required or optional dependency`);
   }
 }
 
@@ -49,7 +53,8 @@ function findSpecifiers(source) {
 for (const file of files) {
   const source = await readFile(file, "utf8");
   for (const specifier of findSpecifiers(source)) {
-    if (specifier.startsWith(".") || specifier.startsWith("/") || builtins.has(specifier)) continue;
+    if (specifier.startsWith(".") || specifier.startsWith("/") || builtins.has(specifier) ||
+        (relative(root, file).replaceAll("\\", "/") === "src/adapters/vercel.js" && allowedDependencies.has(specifier))) continue;
     errors.push(`${relative(root, file)} imports external package "${specifier}"`);
   }
 }
@@ -59,5 +64,7 @@ if (errors.length) {
   for (const error of errors) console.error(`- ${error}`);
   process.exitCode = 1;
 } else {
-  console.log(`Production dependency audit passed: 0 package dependencies; ${files.length} source modules use only local modules and Node built-ins.`);
+  const lifecycleCount = (manifest.dependencies ? Object.keys(manifest.dependencies).length : 0) +
+    (manifest.optionalDependencies ? Object.keys(manifest.optionalDependencies).length : 0);
+  console.log(`Production dependency audit passed: ${lifecycleCount} optional platform lifecycle dependency; ${files.length} source modules were checked.`);
 }

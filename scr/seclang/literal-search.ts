@@ -2,12 +2,14 @@ import type { FastRegex } from "./regex-fast.js";
 
 export type RequiredLiteralScan = {
   ascii: boolean;
+  hasUppercase?: boolean;
   hits?: Uint32Array;
 };
 
 export type RequiredLiteralMatcher = {
   termCount: number;
   stateCount: number;
+  terms: readonly string[];
   scan(value: string): RequiredLiteralScan;
 };
 
@@ -26,6 +28,7 @@ export function createRequiredLiteralMatcher(
     const terms = [
       ...(fastRegex.requiredLiterals ?? []),
       ...(fastRegex.requiredLiteralGroups ?? []).flat(),
+      ...(fastRegex.requiredLiteralAlternatives ?? []).flat(2),
     ];
     if (!terms.length) continue;
     const ids = terms.map((term) => {
@@ -40,6 +43,9 @@ export function createRequiredLiteralMatcher(
     fastRegex.requiredLiteralIds = [...new Set(ids)];
     fastRegex.requiredLiteralGroupIds = fastRegex.requiredLiteralGroups?.map((group) =>
       [...new Set(group.map((term) => termIds.get(term.toLowerCase())!))],
+    );
+    fastRegex.requiredLiteralAlternativeIds = fastRegex.requiredLiteralAlternatives?.map((branch) =>
+      branch.map((group) => [...new Set(group.map((term) => termIds.get(term.toLowerCase())!))]),
     );
   }
   if (!termIds.size) return undefined;
@@ -113,6 +119,7 @@ export function createRequiredLiteralMatcher(
   return {
     termCount: termIds.size,
     stateCount: nodes.length,
+    terms: [...termIds.keys()],
     scan(value) {
       const hits = new Uint32Array(wordCount);
       scanGeneration = (scanGeneration + 1) >>> 0;
@@ -122,6 +129,7 @@ export function createRequiredLiteralMatcher(
       }
       const generation = scanGeneration;
       let state = 0;
+      let hasUppercase = false;
       const record = (nextState: number) => {
         if (outputSeen[nextState] === generation) return;
         for (
@@ -156,7 +164,10 @@ export function createRequiredLiteralMatcher(
       while (index < value.length) {
         if (rawCode > 0x7f) return { ascii: false };
         let code = rawCode;
-        if (code >= 0x41 && code <= 0x5a) code += 0x20;
+        if (code >= 0x41 && code <= 0x5a) {
+          code += 0x20;
+          hasUppercase = true;
+        }
         let runEnd = index + 1;
         let nextRawCode = runEnd < value.length ? value.charCodeAt(runEnd) : -1;
         while (nextRawCode === rawCode) {
@@ -177,7 +188,7 @@ export function createRequiredLiteralMatcher(
         index = runEnd;
         rawCode = nextRawCode;
       }
-      return { ascii: true, hits };
+      return { ascii: true, hasUppercase, hits };
     },
   };
 }

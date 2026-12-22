@@ -1,16 +1,12 @@
 import config from "../../aegis.config.js";
-import health from "../../functions/health.js";
 import html403 from "../../respond/403.html";
 import html404 from "../../respond/404.html";
 import html5xx from "../../respond/5xx.html";
-import { createShield } from "../shield.js";
-import { getTrustedClientIp } from "../client-ip.js";
 import { createEdgeCrsInspector } from "../crs-edge.js";
+import { getTrustedClientIp } from "../client-ip.js";
+import { createSharedRuntime } from "./shared-runtime.js";
 
-const wafInspector = await createEdgeCrsInspector(config);
-const shield = createShield({ ...config, waf: { ...config.waf, engine: "crs" } }, {
-  functions: { health },
-  wafInspector,
+const adapter = createSharedRuntime(await createEdgeCrsInspector(config), {
   htmlErrors: {
     "403": config.errorPages?.["403"] ?? html403,
     "404": config.errorPages?.["404"] ?? html404,
@@ -18,8 +14,20 @@ const shield = createShield({ ...config, waf: { ...config.waf, engine: "crs" } }
   },
 });
 
-export default async function handler(request, context) {
-  return shield.handle(request, {
-    clientIp: context?.ip || getTrustedClientIp(request, "netlify")
+function netlifyEnvironment() {
+  try {
+    return globalThis.Netlify?.env?.toObject?.() || {};
+  } catch {
+    return {};
+  }
+}
+
+export default function handler(request, context) {
+  return adapter.fetch(request, {
+    clientIp: context?.ip || getTrustedClientIp(request, "netlify"),
+    env: netlifyEnvironment(),
+    ctx: context,
   });
 }
+
+export const getAdaptiveReport = () => adapter.getAdaptiveReport();

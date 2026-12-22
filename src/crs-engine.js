@@ -86,7 +86,7 @@ async function validateBundle(bundle) {
 
 function ruleHit(result, target) {
   if (!result.blocked) return null;
-  const ruleId = result.matched.at(-1);
+  const ruleId = result.lastMatchedId ?? result.matched?.at(-1);
   return {
     rule: {
       id: ruleId ? `seclang-${ruleId}` : "seclang-block",

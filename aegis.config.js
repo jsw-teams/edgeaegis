@@ -45,9 +45,55 @@ export default {
     failureStatuses: [502, 503, 504]
   },
 
+  // Fetch 反代对应 NGINX proxy_* 设置。上游响应默认流式透传；CRS 响应体
+  // 检查仍按 waf.crs.maxResponseBytes 有界读取，超限时失败关闭。
+  proxy: {
+    connectTimeoutMs: 10000,
+    sendTimeoutMs: 10000,
+    readTimeoutMs: 30000,
+    requestBuffering: "on",
+    responseBuffering: "off",
+    maxResponseBufferBytes: 1024 * 1024,
+    forwardHeaders: true,
+    requestHeaders: {},
+    removeRequestHeaders: [],
+    responseHeaders: {},
+    hideResponseHeaders: [],
+    redirect: "off",
+    nextUpstream: {
+      tries: 3,
+      statuses: [],
+      retryNonIdempotent: false
+    }
+  },
+
   // 免费边缘函数可直接使用的 CIDR 组，无需付费平台 IP Group API 或运行时远程查询。
   // block 组先于限流和 WAF 执行；allow 组仅跳过限流。拒绝始终优先于放行。
   ipGroups: [],
+
+  // L2 默认开启；路由会自动获得稳定 ID，成功请求用于学习速率基线和客户端突发分布。
+  adaptiveProtection: {
+    windowMs: 5 * 60 * 1000,
+    baselineWindowMs: 60 * 60 * 1000,
+    minTrainingMinutes: 10,
+    maxRoutes: 256,
+    maxClients: 1024,
+    minAccepted: 100,
+    minConfirmed: 5,
+    minClients: 10,
+    minAnomalyRpm: 30
+  },
+
+  // 可选的上游 WAF 控制 API。留空 endpoint 时本地 L0/L2 完整工作；配置后，
+  // 达到 L2 报告门槛时异步发送去标识化证据。API 可回传有版本和短 TTL 的
+  // L0 令牌桶策略；token 只从云平台密钥 EDGEAEGIS_UPSTREAM_WAF_TOKEN 读取。
+  upstreamWafApi: {
+    endpoint: "",
+    tokenBinding: "EDGEAEGIS_UPSTREAM_WAF_TOKEN",
+    service: "edgeaegis",
+    timeoutMs: 1500,
+    acceptPolicies: true
+  },
 
   // 所有生产适配器都必须加载完整 SecLang/OWASP CRS 检查器。
   waf: {
@@ -75,6 +121,7 @@ export default {
     {
       pattern: "/*",
       target: "https://httpbin.org", // 替换为你的源站地址，例如 https://api.yourdomain.com
+      adaptiveId: "api",
       methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
       preserveHost: false,
       stripPrefix: false

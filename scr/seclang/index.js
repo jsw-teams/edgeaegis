@@ -1082,6 +1082,43 @@ function cachedHasRequiredLiteralGroups(value, groups, context) {
     }
     return true;
 }
+function cachedHasRequiredLiteralAlternatives(value, alternatives, context) {
+    if (!alternatives?.length)
+        return undefined;
+    const matcher = context?.program?.requiredLiteralMatcher;
+    const scanned = cachedRequiredLiteralScan(value, context);
+    if (!scanned?.ascii || !scanned.hits)
+        return undefined;
+    for (const groups of alternatives) {
+        let branchMatches = true;
+        let offset = 0;
+        let searchable;
+        for (const group of groups) {
+            let groupMatches = false;
+            let nextOffset = Number.POSITIVE_INFINITY;
+            for (const id of group) {
+                if (scanned.hits[id >>> 5] & (1 << (id & 31))) {
+                    groupMatches = true;
+                    searchable ??= scanned.hasUppercase ? cachedAsciiLower(value, context) : value;
+                    const term = matcher.terms[id];
+                    if (!term)
+                        continue;
+                    const position = searchable.indexOf(term, offset);
+                    if (position >= 0)
+                        nextOffset = Math.min(nextOffset, position + term.length);
+                }
+            }
+            if (!groupMatches || !Number.isFinite(nextOffset)) {
+                branchMatches = false;
+                break;
+            }
+            offset = nextOffset;
+        }
+        if (branchMatches)
+            return true;
+    }
+    return false;
+}
 function getFastRegexHelpers(context) {
     const executionCache = context?.executionCache;
     if (!executionCache)
@@ -1092,6 +1129,7 @@ function getFastRegexHelpers(context) {
         isAscii: (value) => cachedAscii(value, context),
         hasAnyLiteral: (value, terms) => cachedHasAnyRequiredLiteral(value, terms, context),
         hasRequiredLiteralGroups: (value, groups) => cachedHasRequiredLiteralGroups(value, groups, context),
+        hasRequiredLiteralAlternatives: (value, alternatives) => cachedHasRequiredLiteralAlternatives(value, alternatives, context),
     };
 }
 function cachedDetector(value, kind, context, detect) {
@@ -2345,9 +2383,9 @@ export function executeSecLang(program, request, { tx: inputTx = {}, phases = [1
             asciiLower(utf8Bytes(k)),
             typeof v === "string" ? utf8Bytes(v) : v,
         ]));
-    // Rule IDs are part of the inspection result, even when expensive event
-    // diagnostics are disabled for the internal CRS hot path.
-    const matched = [];
+    // Keep full match arrays only when callers requested diagnostic output.
+    const matched = captureDiagnostics ? [] : undefined;
+    let lastMatchedId;
     const events = captureDiagnostics ? [] : undefined;
     const context = transaction ?? {
         tx,
@@ -2482,7 +2520,8 @@ export function executeSecLang(program, request, { tx: inputTx = {}, phases = [1
                 }
                 if (!allMatched)
                     continue;
-                matched.push(rule.actions.id);
+                lastMatchedId = rule.actions.id;
+                matched?.push(rule.actions.id);
                 if (events) {
                     const message = macro(utf8Bytes(rule.actions.message ?? ""), tx, context);
                     const logdata = macro(rule.actions.logdata ?? "", tx, context);
@@ -2544,7 +2583,7 @@ export function executeSecLang(program, request, { tx: inputTx = {}, phases = [1
             : {
                 blocked,
                 status: blocked ? status : 200,
-                matched,
+                lastMatchedId,
                 ...(score === undefined ? {} : { score }),
                 transaction: context,
             };

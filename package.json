@@ -33,6 +33,12 @@
     "tools/verify-base64-transforms.mjs",
     "tools/verify-form-entries.mjs",
     "tools/verify-full-crs.mjs",
+    "tools/verify-regex-alternatives.mjs",
+    "tools/verify-adaptive-protection.mjs",
+    "tools/verify-adaptive-integration.mjs",
+    "tools/verify-function-runtime.mjs",
+    "tools/verify-upstream-waf-api.mjs",
+    "tools/verify-reviewed-protection.mjs",
     "tools/verify-regex-prefilter.mjs",
     "tsconfig.json",
     "tsconfig.build.json",
@@ -50,6 +56,11 @@
   "exports": {
     ".": "./src/index.js",
     "./shield": "./src/shield.js",
+    "./adaptive-protection": "./src/adaptive-protection.js",
+    "./reviewed-protection": "./src/reviewed-protection.js",
+    "./function-registry": "./src/function-registry.js",
+    "./upstream-waf-api": "./src/upstream-waf-api.js",
+    "./runtime": "./src/adapters/shared-runtime.js",
     "./error-pages": "./src/error-pages.js",
     "./proxy": "./src/proxy.js",
     "./tools/build-error-pages": "./tools/build-error-pages.mjs",
@@ -88,8 +99,12 @@
     "test:crs": "node tools/verify-full-crs.mjs",
     "rules:sync": "npm run build:crs && node tools/sync-native-seclang.mjs",
     "audit:runtime": "node tools/audit-runtime-dependencies.mjs",
-    "test": "npm run audit:runtime && npm run build:crs && npm run test:regex && npm run test:base64 && npm run test:form && npm run test:ip-groups && npm run test:crs",
-    "test:regex": "node tools/verify-regex-prefilter.mjs",
+    "test": "npm run audit:runtime && npm run test:adaptive && npm run build:crs && npm run test:regex && npm run test:base64 && npm run test:form && npm run test:ip-groups && npm run test:reviewed && npm run test:functions && npm run test:upstream-waf && npm run test:crs",
+    "test:adaptive": "node tools/verify-adaptive-protection.mjs && node tools/verify-adaptive-integration.mjs",
+    "test:reviewed": "node tools/verify-reviewed-protection.mjs",
+    "test:functions": "node tools/verify-function-runtime.mjs",
+    "test:upstream-waf": "node tools/verify-upstream-waf-api.mjs",
+    "test:regex": "node tools/verify-regex-prefilter.mjs && node tools/verify-regex-alternatives.mjs",
     "test:base64": "node tools/verify-base64-transforms.mjs",
     "test:form": "node tools/verify-form-entries.mjs",
     "test:ip-groups": "node tools/verify-ip-groups.mjs"
@@ -110,5 +125,8 @@
     "cloudflare-workers",
     "high-concurrency",
     "security"
-  ]
+  ],
+  "optionalDependencies": {
+    "@vercel/functions": "^4.0.7"
+  }
 }

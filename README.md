@@ -56,9 +56,27 @@ npm run build:crs:cloudflare
 npm run deploy
 ```
 
-The Cloudflare deploy button and `wrangler.jsonc` both select this full-rules adapter. Use the target account's Worker CPU metrics to tune implementation hotspots while preserving the complete rule execution.
+The Cloudflare deploy button and `wrangler.jsonc` both select this full-rules adapter. All 706 CRS source rules remain loaded. The adapter does not reduce body coverage or use L2 throttling as a substitute for CRS inspection.
 
 Netlify Edge uses a generated self-contained Deno-compatible bundle. `npm run build:netlify` embeds the checked-in Wasm bytes into that bundle; Deno compiles each module once at isolate startup. This avoids a runtime asset request and avoids Deno's experimental raw-byte import requirement. Netlify documents Deno as its Edge runtime and recommends bundled ESM for generated integrations.
+
+### Platform execution profiles
+
+| Platform | Shared firewall adapter | Current execution constraint to plan for |
+| --- | --- | --- |
+| Cloudflare Workers Free | Fetch/V8 | 10 ms CPU per request. The complete CRS path is retained; the repository benchmark measures Node locally and does not certify Worker CPU. |
+| Netlify Edge | Fetch/Deno | 50 ms CPU per request. Runtime bindings are read from `Netlify.env`. |
+| Vercel | Node.js Function | Node Functions on Fluid compute default to 300 s function duration; inspect active CPU metrics separately. |
+| Alibaba ESA Pages | Fetch/V8 Edge Function | 100 ms CPU per request. |
+| Tencent EdgeOne Pages | Fetch/V8 Edge Function | 200 ms CPU slice per invocation. |
+
+Provider entries select a runtime-compatible full CRS loader and translate IP, environment, and request context. Firewall order, learning, automatic L0 rate enforcement, and proxy handling live in shared modules. Cloudflare Free's 10 ms limit remains a constraint to solve through execution-path optimization; requests continue through the complete CRS path without a platform-specific body cap.
+
+## L2 adaptive learning and L0 enforcement
+
+L2 is enabled by default. Routes receive a stable generated ID automatically, so no environment variable or per-route learning setup is needed. L2 learns one-minute route traffic samples over a bounded baseline, uses median/MAD for volume spikes, and derives per-client rate limits from peak-rate P95. After at least 10 minutes, 100 accepted requests, and 10 clients, L0 automatically enforces the learned route token bucket after full inbound CRS inspection. Complete response CRS inspection still runs before the response is returned.
+
+L2 reports anomaly evidence and applied rate settings in platform function logs. Client IPs stay only in a bounded instance-local memory map and never enter the report. Training is per isolate and is not presented as a global baseline. Set `EDGEAEGIS_L2_MODE=observe` to temporarily keep learning and reports while disabling automatic learned limits; set it to `off` to disable L2. A versioned short-lived `EDGEAEGIS_L2_POLICY` can explicitly override route limits. See [L0/L1/L2 learning and policy format](docs/ADAPTIVE-PROTECTION.md).
 
 Refresh the source bundle manually with:
 
@@ -84,7 +102,9 @@ Each source must be a complete HTML document smaller than 256 KiB. The only runt
 
 ## Routes and configuration
 
-`aegis.config.js` is the main configuration. It defines route targets, allowed hosts, request limits, rate limits, WAF rules, and response headers. A route can forward to an origin or invoke a registered function such as the built-in `/health` handler. The proxy streams origin responses and converts origin errors into the configured static 5xx page for browser requests.
+`aegis.config.js` is the main configuration. It defines route targets, allowed hosts, request limits, rate limits, complete WAF rules, adaptive learning, proxy behavior, and response headers. A route can forward to an origin or invoke a registered function such as the built-in `/health` handler. Functions are statically registered in `functions/index.js`, then dynamically selected by route name. Each route grants only the environment bindings it lists in `functionBindings`; `waitUntil` is an explicit `functionCapabilities` capability. Request data never becomes executable source. The NGINX-aligned proxy settings include separate connect/send/read timeouts, request/response buffering, forwarding headers, response-header edits, redirects, upstream failover, and retry rules. Streaming responses have an idle timeout; in-memory buffering has an explicit byte limit.
+
+L2 reports can connect to an operator-owned WAF control API through `upstreamWafApi.endpoint`. Reports are sent asynchronously with the `EDGEAEGIS_UPSTREAM_WAF_TOKEN` secret binding; the API may return a short-lived versioned route token-bucket policy for L0. The connector sends aggregate evidence only and never adds network work to the current request's decision. See [the L0/L1/L2 API contract](docs/ADAPTIVE-PROTECTION.md#上游-waf-api-联动).
 
 Business-specific rules can be added to `waf.customRules`; they run alongside the complete CRS checks:
 
@@ -123,6 +143,8 @@ Tencent documents managed IP groups as Standard and Enterprise plan features, wh
 | `npm run start` | Start the Node server for production use. |
 | `npm run build [platform]` | Generate a platform worker and static error pages. |
 | `npm run build:cloudflare` | Build the Cloudflare full-CRS Worker entry. |
+| `npm run build:netlify` | Build the self-contained Netlify Edge bundle. |
+| `npm run build:vercel` | Build the Vercel Node.js Function entry. |
 | `npm run build:esa` | Build the Alibaba ESA Fetch API function entry. |
 | `npm run build:edgeone` | Build the Tencent EdgeOne Fetch API function entry. |
 | `npm run doctor` | Load the config and report the runtime version. |
@@ -136,6 +158,7 @@ Tencent documents managed IP groups as Standard and Enterprise plan features, wh
 
 - [Configuration and first request](docs/TUTORIAL.md)
 - [Build and deploy](docs/DEPLOYMENT.md)
+- [Adaptive protection and proxy configuration](docs/ADAPTIVE-PROTECTION.md)
 
 ## License
 

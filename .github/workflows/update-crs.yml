@@ -1,0 +1,55 @@
+name: Track upstream OWASP CRS releases
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: edgeaegis-upstream-crs
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.repository == 'jsw-teams/edgeaegis'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: true
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci --no-audit --no-fund
+      - name: Fetch and strictly validate the latest upstream bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: npm run rules:sync
+      - run: npm run test:crs
+      - run: npm run test:regex
+      - name: Open or refresh the upstream update pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          git add -- rules/seclang-bundle.json
+          if git diff --cached --quiet; then
+            echo "The checked-in CRS bundle already matches upstream."
+            exit 0
+          fi
+          branch="automation/update-crs"
+          git checkout -B "$branch"
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -m "chore: update upstream OWASP CRS bundle"
+          git push --force origin "HEAD:$branch"
+          pull_number="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --head "$branch" --json number --jq '.[0].number // empty')"
+          if [ -n "$pull_number" ]; then
+            gh pr edit "$pull_number" --repo "$GITHUB_REPOSITORY" --title "chore: update upstream OWASP CRS bundle" --body "Daily upstream release check. The source bundle is resolved from the latest OWASP CRS release, hash-verified, and full-CRS validated before this pull request is updated."
+          else
+            gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --title "chore: update upstream OWASP CRS bundle" --body "Daily upstream release check. The source bundle is resolved from the latest OWASP CRS release, hash-verified, and full-CRS validated before this pull request is opened."
+          fi

@@ -14,6 +14,10 @@ export type FastRegexHelpers = {
     value: string,
     groups: readonly (readonly number[])[] | undefined,
   ): boolean | undefined;
+  hasRequiredLiteralAlternatives?(
+    value: string,
+    alternatives: readonly (readonly (readonly number[])[])[] | undefined,
+  ): boolean | undefined;
 };
 export type FastRegex = {
   usesHelpers?: boolean;
@@ -21,6 +25,9 @@ export type FastRegex = {
   requiredLiteralIds?: readonly number[];
   requiredLiteralGroups?: readonly (readonly string[])[] | undefined;
   requiredLiteralGroupIds?: readonly (readonly number[])[] | undefined;
+  // Each branch is a regex alternative; its OR-terms must occur in group order.
+  requiredLiteralAlternatives?: readonly (readonly (readonly string[])[])[] | undefined;
+  requiredLiteralAlternativeIds?: readonly (readonly (readonly number[])[])[] | undefined;
   test(value: string, helpers?: FastRegexHelpers): boolean | undefined;
 };
 
@@ -41,7 +48,14 @@ export function compileFastRegex(
       usesHelpers: true,
       requiredLiterals: literal.requiredLiterals ?? [],
       requiredLiteralGroups: literal.requiredLiteralGroups ?? [],
+      requiredLiteralAlternatives: literal.requiredLiteralAlternatives,
       test(value, helpers) {
+        const alternatives = helpers?.hasRequiredLiteralAlternatives?.(
+          value,
+          fastRegex.requiredLiteralAlternativeIds,
+        );
+        if (alternatives === false) return false;
+        if (alternatives === true) return native.test(value, helpers);
         const grouped = helpers?.hasRequiredLiteralGroups?.(
           value,
           fastRegex.requiredLiteralGroupIds,
@@ -64,11 +78,66 @@ type RegexLiteralCondition = {
   exact?: string | undefined;
   required?: string[] | undefined;
   requiredGroups?: string[][] | undefined;
+  requiredAlternatives?: string[][][] | undefined;
   prefix?: string;
   suffix?: string;
 };
 
-/** Derive a necessary literal witness from ordinary regex structure; unknown syntax fails open. */
+const MAX_REQUIRED_LITERAL_ALTERNATIVES = 4_096;
+const MAX_REQUIRED_LITERAL_GROUPS_PER_ALTERNATIVE = 128;
+const MAX_REQUIRED_LITERAL_TERMS = 32_768;
+const MIN_REQUIRED_LITERAL_ALTERNATIVES = 16;
+const MIN_REQUIRED_LITERAL_ALTERNATIVE_GROUPS = 64;
+
+function literalGroupsFor(value: string): string[][] {
+  const groups: string[][] = [];
+  const tokenPattern = /[0-9A-Z_a-z]{2,}/gi;
+  let position = 0;
+  for (const match of value.matchAll(tokenPattern)) {
+    const prefix = value.slice(position, match.index);
+    if (prefix && /^[\x00-\x7f]+$/.test(prefix)) groups.push([prefix]);
+    groups.push([match[0]!]);
+    position = match.index + match[0]!.length;
+  }
+  const suffix = value.slice(position);
+  if (suffix && /^[\x00-\x7f]+$/.test(suffix)) groups.push([suffix]);
+  if (!groups.length && value && /^[\x00-\x7f]+$/.test(value)) groups.push([...new Set(value)]);
+  return groups;
+}
+
+function mergeRequiredGroups(left: string[][], right: string[][]): string[][] {
+  const groups = [...left, ...right];
+  return [...new Map(groups.map((group) => [group.join("\0"), group])).values()];
+}
+
+function requiredAlternativeKey(groups: string[][]): string {
+  return groups.map((group) => [...new Set(group)].sort().join("\0")).join("\u0001");
+}
+
+function concatenateRequiredAlternatives(
+  left: string[][][] | undefined,
+  right: string[][][] | undefined,
+): string[][][] | undefined {
+  const leftBranches = left ?? [[]];
+  const rightBranches = right ?? [[]];
+  if (leftBranches.length * rightBranches.length > MAX_REQUIRED_LITERAL_ALTERNATIVES) {
+    return undefined;
+  }
+  const result: string[][][] = [];
+  for (const leftBranch of leftBranches) for (const rightBranch of rightBranches) {
+    const groups = mergeRequiredGroups(leftBranch, rightBranch);
+    if (
+      groups.length > MAX_REQUIRED_LITERAL_GROUPS_PER_ALTERNATIVE ||
+      groups.reduce((total, group) => total + group.length, 0) > MAX_REQUIRED_LITERAL_TERMS
+    ) return undefined;
+    result.push(groups);
+  }
+  const unique = new Map<string, string[][]>();
+  for (const branch of result) unique.set(requiredAlternativeKey(branch), branch);
+  return [...unique.values()];
+}
+
+/** Derive conservative, ordered necessary literals; unsupported syntax drops that branch to empty. */
 function compileRequiredLiteralPrefilter(source: string): FastRegex | undefined {
   if (
     source.length > 65536 ||
@@ -86,33 +155,20 @@ function compileRequiredLiteralPrefilter(source: string): FastRegex | undefined 
 
   const literalTokens = (value: string): string[] =>
     [...new Set(value.match(/[0-9A-Z_a-z]{2,}/gi) ?? [])];
-  const literalGroups = (value: string): string[][] => {
-    const groups: string[][] = [];
-    const tokenPattern = /[0-9A-Z_a-z]{2,}/gi;
-    let position = 0;
-    for (const match of value.matchAll(tokenPattern)) {
-      const prefix = value.slice(position, match.index);
-      if (prefix && /^[\x00-\x7f]+$/.test(prefix)) groups.push([prefix]);
-      groups.push([match[0]!]);
-      position = match.index + match[0]!.length;
-    }
-    const suffix = value.slice(position);
-    if (suffix && /^[\x00-\x7f]+$/.test(suffix)) groups.push([suffix]);
-    if (!groups.length && value && /^[\x00-\x7f]+$/.test(value)) groups.push([value]);
-    return groups;
-  };
+  const literalGroups = (value: string): string[][] => literalGroupsFor(value);
   const literal = (value: string): RegexLiteralCondition => {
     const tokens = literalTokens(value);
     return {
       exact: value,
       required: tokens.length ? tokens : [...new Set(value)],
       requiredGroups: literalGroups(value),
+      requiredAlternatives: [literalGroups(value)],
       prefix: value,
       suffix: value,
     };
   };
-  const empty = (): RegexLiteralCondition => ({ exact: "", prefix: "", suffix: "" });
-  const unknown = (): RegexLiteralCondition => ({ exact: undefined, prefix: "", suffix: "" });
+  const empty = (): RegexLiteralCondition => ({ exact: "", requiredAlternatives: [[]], prefix: "", suffix: "" });
+  const unknown = (): RegexLiteralCondition => ({ exact: undefined, requiredAlternatives: [[]], prefix: "", suffix: "" });
 
   function chooseRequired(
     left: string[] | undefined,
@@ -145,6 +201,10 @@ function compileRequiredLiteralPrefilter(source: string): FastRegex | undefined 
       left.exact !== undefined && right.exact !== undefined
         ? left.exact + right.exact
         : undefined;
+    const requiredAlternatives = concatenateRequiredAlternatives(
+      left.requiredAlternatives ?? [left.requiredGroups ?? []],
+      right.requiredAlternatives ?? [right.requiredGroups ?? []],
+    );
     const leftSuffix = left.suffix ?? "";
     const rightPrefix = right.prefix ?? "";
     const prefix = left.exact !== undefined ? left.exact + rightPrefix : left.prefix ?? "";
@@ -166,6 +226,7 @@ function compileRequiredLiteralPrefilter(source: string): FastRegex | undefined 
     return {
       exact,
       required,
+      requiredAlternatives,
       requiredGroups: [
         ...new Map(
           requiredGroups
@@ -212,13 +273,50 @@ function compileRequiredLiteralPrefilter(source: string): FastRegex | undefined 
     const alternativeGroup = branchWitnesses.every((group) => group?.length)
       ? [...new Set(branchWitnesses.flatMap((group) => group!))]
       : undefined;
+    const groupKey = (group: string[]) => [...new Set(group)].sort().join("\0");
+    const sharedGroups = branches.length > 1
+      ? (first.requiredGroups ?? []).filter((group) =>
+          branches.slice(1).every((branch) =>
+            branch.requiredGroups?.some((candidate) => groupKey(candidate) === groupKey(group)),
+          ),
+        )
+      : [];
+    const requiredGroups = branches.length === 1
+      ? first.requiredGroups ?? []
+      : [...sharedGroups, ...(alternativeGroup?.length ? [alternativeGroup] : [])];
+    let requiredAlternatives: string[][][] | undefined = [];
+    let alternativeTerms = 0;
+    for (const branch of branches) {
+      const branchAlternatives = branch.requiredAlternatives ?? [[]];
+      alternativeTerms += branchAlternatives.reduce(
+        (total, groups) => total + groups.reduce((groupTotal, group) => groupTotal + group.length, 0),
+        0,
+      );
+      if (
+        !requiredAlternatives ||
+        requiredAlternatives.length + branchAlternatives.length > MAX_REQUIRED_LITERAL_ALTERNATIVES ||
+        branchAlternatives.some((groups) => groups.length > MAX_REQUIRED_LITERAL_GROUPS_PER_ALTERNATIVE) ||
+        alternativeTerms > MAX_REQUIRED_LITERAL_TERMS
+      ) {
+        requiredAlternatives = undefined;
+        break;
+      }
+      requiredAlternatives.push(...branchAlternatives);
+    }
+    if (requiredAlternatives) {
+      const unique = new Map<string, string[][]>();
+      for (const groups of requiredAlternatives) {
+        const normalized = mergeRequiredGroups([], groups);
+        unique.set(requiredAlternativeKey(normalized), normalized);
+      }
+      requiredAlternatives = [...unique.values()];
+    }
     const witnesses = chooseRequired(required, literalTokens(prefix));
     return {
       exact,
       required: chooseRequired(witnesses, literalTokens(suffix)),
-      requiredGroups: branches.length === 1
-        ? first.requiredGroups ?? []
-        : alternativeGroup?.length ? [alternativeGroup] : [],
+      requiredGroups: [...new Map(requiredGroups.map((group) => [groupKey(group), group])).values()],
+      requiredAlternatives,
       prefix,
       suffix,
     };
@@ -348,6 +446,7 @@ function compileRequiredLiteralPrefilter(source: string): FastRegex | undefined 
           exact: undefined,
           required: choices,
           requiredGroups: [choices],
+          requiredAlternatives: [[choices]],
           prefix: "",
           suffix: "",
         };
@@ -487,6 +586,7 @@ function compileRequiredLiteralPrefilter(source: string): FastRegex | undefined 
             literalTokens(part.suffix ?? ""),
           ),
           requiredGroups: part.requiredGroups,
+          requiredAlternatives: part.requiredAlternatives,
           prefix: part.prefix ?? "",
           suffix: part.suffix ?? "",
         };
@@ -505,6 +605,7 @@ function compileRequiredLiteralPrefilter(source: string): FastRegex | undefined 
                   literalTokens(part.suffix ?? ""),
                 ),
                 requiredGroups: part.requiredGroups,
+                requiredAlternatives: part.requiredAlternatives,
                 prefix: part.prefix ?? "",
                 suffix: part.suffix ?? "",
               };
@@ -534,9 +635,30 @@ function compileRequiredLiteralPrefilter(source: string): FastRegex | undefined 
   const groups = parsed?.requiredGroups
     ?.map((group) => [...new Set(group)].filter(Boolean))
     .filter((group) => group.length);
+  const normalizedAlternatives = parsed?.requiredAlternatives?.map((branch) =>
+    branch
+      .map((group) => [...new Set(group)].filter(Boolean))
+      .filter((group) => group.length),
+  );
+  const requiredLiteralAlternatives = normalizedAlternatives?.every(
+    (branch) => branch.length <= MAX_REQUIRED_LITERAL_GROUPS_PER_ALTERNATIVE,
+  ) ? normalizedAlternatives : undefined;
+  const alternativeTerms = requiredLiteralAlternatives?.reduce(
+    (total, branch) => total + branch.reduce((branchTotal, group) => branchTotal + group.length, 0),
+    0,
+  ) ?? 0;
+  const boundedAlternatives = alternativeTerms <= MAX_REQUIRED_LITERAL_TERMS
+    ? requiredLiteralAlternatives
+    : undefined;
+  const alternativeGroupCount = boundedAlternatives?.reduce((total, branch) => total + branch.length, 0) ?? 0;
+  const executionAlternatives = boundedAlternatives &&
+    boundedAlternatives.length >= MIN_REQUIRED_LITERAL_ALTERNATIVES &&
+    alternativeGroupCount >= MIN_REQUIRED_LITERAL_ALTERNATIVE_GROUPS
+    ? boundedAlternatives
+    : undefined;
   if (
     offset !== source.length ||
-    (!tokens?.length && !groups?.length) ||
+    (!tokens?.length && !groups?.length && !boundedAlternatives?.some((branch) => branch.length)) ||
     (tokens?.length ?? 0) > 2_048
   ) return undefined;
   const rankedGroups = [...(groups ?? [])].sort((left, right) => {
@@ -573,7 +695,14 @@ function compileRequiredLiteralPrefilter(source: string): FastRegex | undefined 
       usesHelpers: true,
       requiredLiterals: searchTerms,
       requiredLiteralGroups: searchGroups,
+      requiredLiteralAlternatives: executionAlternatives,
       test(value, helpers) {
+        const alternative = helpers?.hasRequiredLiteralAlternatives?.(
+          value,
+          fastRegex.requiredLiteralAlternativeIds,
+        );
+        if (alternative === false) return false;
+        if (alternative === true) return undefined;
         const grouped = helpers?.hasRequiredLiteralGroups?.(
           value,
           fastRegex.requiredLiteralGroupIds,

@@ -1,20 +1,12 @@
 import config from "../../aegis.config.js";
-import health from "../../functions/health.js";
 import html403 from "../../respond/403.html";
 import html404 from "../../respond/404.html";
 import html5xx from "../../respond/5xx.html";
 import { createEdgeCrsInspector } from "../crs-edge.js";
-import { createShield } from "../shield.js";
 import { getTrustedClientIp } from "../client-ip.js";
+import { createSharedRuntime } from "./shared-runtime.js";
 
-const wafInspector = await createEdgeCrsInspector(config);
-const fullConfig = {
-  ...config,
-  waf: { ...config.waf, engine: "crs" },
-};
-const shield = createShield(fullConfig, {
-  functions: { health },
-  wafInspector,
+const adapter = createSharedRuntime(await createEdgeCrsInspector(config), {
   htmlErrors: {
     "403": config.errorPages?.["403"] ?? html403,
     "404": config.errorPages?.["404"] ?? html404,
@@ -23,11 +15,13 @@ const shield = createShield(fullConfig, {
 });
 
 export default {
-  async fetch(request, env, ctx) {
-    return shield.handle(request, {
+  fetch(request, env, ctx) {
+    return adapter.fetch(request, {
       env,
       ctx,
       clientIp: getTrustedClientIp(request, "cloudflare"),
     });
   },
 };
+
+export const getAdaptiveReport = () => adapter.getAdaptiveReport();
