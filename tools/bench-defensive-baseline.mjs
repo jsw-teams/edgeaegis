@@ -65,7 +65,23 @@ async function main(which, perBatch, batches) {
     routes: [{ pattern: "api.test/inventory", target: "function:upstreamFixture", methods: ["GET", "POST"] }],
   };
   let handled = 0;
+  const l2Mode = process.env.EDGEAEGIS_BENCH_L2 || "off";
+  let adaptiveProtection, reviewedProtection;
+  if (l2Mode !== "off") {
+    const {createAdaptiveProtection}=await import(new URL("src/adaptive-protection.js", root));
+    adaptiveProtection=createAdaptiveProtection({routes:["inventory"]});
+    if (l2Mode==="enforce") {
+      const {createReviewedProtection}=await import(new URL("src/reviewed-protection.js", root));
+      reviewedProtection=createReviewedProtection();
+    }
+    route.routes[0].adaptiveId="inventory";
+  }
+  const now=Date.now();
+  const env={EDGEAEGIS_L2_MODE:l2Mode,EDGEAEGIS_L2_POLICY:JSON.stringify({version:1,issuedAt:now,expiresAt:now+60_000,
+    policies:[{routeId:"inventory",burst:500,refillPerSec:500,evidenceId:"benign-benchmark"}]})};
   const app = createShield(route, {
+    adaptiveProtection,reviewedProtection,
+    adaptiveProtectionEnabled: e=>e?.EDGEAEGIS_L2_MODE==="observe"||e?.EDGEAEGIS_L2_MODE==="enforce",
     wafInspector: inspector,
     functions: {
       upstreamFixture: async request => {
@@ -89,7 +105,7 @@ async function main(which, perBatch, batches) {
       headers: { accept: "application/json", ...(type ? { "content-type": type[0] } : {}) },
       ...(type ? { body: type[1] } : {}),
     });
-    const answer = await app.handle(request, { clientIp: ip });
+    const answer = await app.handle(request, { clientIp: ip, env });
     if (answer.status !== 200) throw new Error("Unexpected fixture status " + answer.status + ": " + await answer.text());
     assert.equal(answer.headers.get("content-type"), "application/json");
     assert.deepEqual(await answer.json(), { label: "stationery", units: 2, ok: true });
@@ -151,5 +167,5 @@ if (cases.includes(mode)) {
       }
     };
   }
-  console.log(JSON.stringify({ node: process.version, platform: process.platform, engineVersion, inventory, reports }, null, 2));
+  console.log(JSON.stringify({ node: process.version, platform: process.platform, l2Mode: process.env.EDGEAEGIS_BENCH_L2 || "off", engineVersion, inventory, reports }, null, 2));
 }

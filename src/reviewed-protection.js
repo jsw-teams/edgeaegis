@@ -4,16 +4,18 @@ import { parseIp } from "./ip-address.js";
 const ROUTE = /^[a-z][a-z0-9._-]{0,63}$/;
 const EVIDENCE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$/;
 const MAX_TTL_MS = 15 * 60_000;
+const MAX_CLOCK_SKEW_MS = 30_000;
 const PASS = Object.freeze({ allowed: true });
 const isInt = Number.isSafeInteger;
 
-function readPolicy(raw, now) {
+function readPolicy(raw, now, allowShortFuture = false) {
   if (typeof raw !== "string" || raw.length < 2 || raw.length > 16_384) return null;
   let data;
   try { data = JSON.parse(raw); } catch { return null; }
   if (!data || typeof data !== "object" || Array.isArray(data) ||
       !isInt(data.version) || data.version < 1 || !isInt(data.issuedAt) || !isInt(data.expiresAt) ||
-      data.issuedAt > now || data.expiresAt <= now || data.expiresAt - data.issuedAt > MAX_TTL_MS ||
+      (data.issuedAt > now && (!allowShortFuture || data.issuedAt - now > MAX_CLOCK_SKEW_MS)) ||
+      data.expiresAt <= now || data.expiresAt <= data.issuedAt || data.expiresAt - data.issuedAt > MAX_TTL_MS ||
       !Array.isArray(data.policies) || data.policies.length > 16) return null;
   const policies = new Map();
   for (const p of data.policies) {
@@ -24,7 +26,7 @@ function readPolicy(raw, now) {
         typeof p.evidenceId !== "string" || !EVIDENCE.test(p.evidenceId)) return null;
     policies.set(p.routeId,{burst:p.burst, refillPerSec:p.refillPerSec, clients:new BoundedLRU(512)});
   }
-  return { version:data.version, expiresAt:data.expiresAt, policies };
+  return { version:data.version, issuedAt:data.issuedAt, expiresAt:data.expiresAt, policies };
 }
 
 function identity(clientIp) {
@@ -34,6 +36,30 @@ function identity(clientIp) {
   } catch { return ""; }
 }
 
+/** Convert a current, explicitly approved L2 recommendation into a deployable L0 policy. */
+export function createReviewedPolicySnapshot({ recommendation, approved, version, reviewedAt, burst, refillPerSec } = {}) {
+  if (approved !== true || !recommendation || recommendation.requiresReview !== true ||
+      recommendation.kind !== "review_route_rate_limit" ||
+      !isInt(reviewedAt) || !isInt(recommendation.issuedAt) || !isInt(recommendation.expiresAt) ||
+      reviewedAt < recommendation.issuedAt || reviewedAt >= recommendation.expiresAt) {
+    throw new TypeError("A current, explicitly approved recommendation is required");
+  }
+  const snapshot = {
+    version,
+    issuedAt: reviewedAt,
+    expiresAt: recommendation.expiresAt,
+    policies: [{ routeId: recommendation.routeId, burst, refillPerSec, evidenceId: recommendation.id }],
+  };
+  if (!readPolicy(JSON.stringify(snapshot), reviewedAt)) throw new TypeError("Invalid reviewed rate policy");
+  return snapshot;
+}
+
+export function createReviewedRollbackSnapshot({ version, reviewedAt } = {}) {
+  const snapshot = { version, issuedAt: reviewedAt, expiresAt: reviewedAt + MAX_TTL_MS, policies: [] };
+  if (!readPolicy(JSON.stringify(snapshot), reviewedAt)) throw new TypeError("Invalid review rollback");
+  return snapshot;
+}
+
 /**
  * Enforcement of explicitly operator-reviewed route limits; there is no
  * learned automatic ban, public control endpoint, or remote request lookup.
@@ -41,14 +67,18 @@ function identity(clientIp) {
  */
 export function createReviewedProtection({now=Date.now}={}) {
   if (typeof now !== "function") throw new TypeError("now must be a function");
-  let lastRaw, active, version=0, rejected=false;
+  let lastRaw, active, pending, version=0, rejected=false;
   function install(raw,t=now()) {
     if (typeof raw !== "string" || !isInt(t) || t < 0) return false;
     if (raw===lastRaw) return !rejected;
     lastRaw=raw.length<=16_384 ? raw : undefined;
-    const policy=readPolicy(raw,t);
+    const policy=readPolicy(raw,t,true);
     rejected=!policy || policy.version<=version;
-    if (!rejected) { active=policy; version=policy.version; }
+    pending=rejected ? undefined : policy;
+    if (pending && t>=pending.issuedAt) {
+      if (pending.expiresAt>t) { active=pending; version=pending.version; }
+      pending=undefined;
+    }
     return !rejected;
   }
   return {
@@ -58,6 +88,10 @@ export function createReviewedProtection({now=Date.now}={}) {
       const t=now();
       if (!isInt(t) || t < 0) return PASS;
       if (typeof raw === "string" && raw.length > 0) install(raw,t);
+      if (pending && t>=pending.issuedAt) {
+        if (pending.expiresAt>t) { active=pending; version=pending.version; }
+        pending=undefined;
+      }
       if (!active || active.expiresAt<=t) return PASS;
       const rule=active.policies.get(routeId);
       if (!rule) return PASS;

@@ -1,4 +1,8 @@
 export { createShield } from "./shield.js";
+export { createAdaptiveRisk, deriveClientIdentity, normalizeIpBucket, normalizePathTemplate } from "./adaptive-risk.js";
+export { createChallengeEngine } from "./challenge.js";
+export { createVirtualPatchEngine } from "./virtual-patch.js";
+export { createSharedIntelClient, sanitizeIntelSignal } from "./shared-intel.js";
 export { compileIpGroups } from "./ip-groups.js";
 export { getTrustedClientIp, supportedClientIpPlatforms } from "./client-ip.js";
 export { createWafEngine } from "./waf.js";
@@ -8,6 +12,7 @@ export { createEncryptedCache } from "./encrypted-cache.js";
 export { BoundedLRU, RateLimiter } from "./lru.js";
 export { startNodeServer } from "./server.js";
 export { createAdaptiveProtection } from "./adaptive-protection.js";
-export { createReviewedProtection } from "./reviewed-protection.js";
+export { createReviewedProtection, createReviewedPolicySnapshot, createReviewedRollbackSnapshot } from "./reviewed-protection.js";
+export { createSharedRuntime } from "./adapters/shared-runtime.js";
 export { createFunctionRegistry, createFunctionContext } from "./function-registry.js";
 export { createUpstreamWafApi } from "./upstream-waf-api.js";

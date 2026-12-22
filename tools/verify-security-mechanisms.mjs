@@ -1,0 +1,302 @@
+/**
+ * Verification suite for all self-developed EdgeAegis security mechanisms.
+ * Runs with zero external dependencies on Node.js 18+.
+ */
+import assert from "node:assert/strict";
+import { webcrypto } from "node:crypto";
+if (!globalThis.crypto) globalThis.crypto = webcrypto;
+
+import { createAdaptiveRisk, normalizeIpBucket, normalizePathTemplate, deriveClientIdentity } from "../src/adaptive-risk.js";
+import { createChallengeEngine } from "../src/challenge.js";
+import { createVirtualPatchEngine } from "../src/virtual-patch.js";
+import { createSharedIntelClient, sanitizeIntelSignal } from "../src/shared-intel.js";
+import { createIntelServer } from "../src/intel-server.js";
+import { createShield } from "../src/shield.js";
+
+// 1. Adaptive risk & cross-request behavioral correlation
+{
+  assert.equal(normalizeIpBucket("2001:db8:abcd:0012::1", 64), "2001:0db8:abcd:0012::/64");
+  assert.equal(normalizePathTemplate("/api/users/12345/profile"), "/api/users/:id/profile");
+  assert.equal(normalizePathTemplate("/items/550e8400-e29b-41d4-a716-446655440000"), "/items/:uuid");
+  assert.equal(
+    deriveClientIdentity("203.0.113.10", { sessionId: "sessA" }),
+    "203.0.113.10|s:sessA",
+  );
+
+  const engine = createAdaptiveRisk({
+    mode: "enforce",
+    capacity: 100,
+    threshold: 10,
+    halfLifeMs: 60_000,
+    dedupWindowMs: 5_000,
+    benignPathDiversity: 4,
+    routeBaselines: [{ prefix: "/admin", riskMultiplier: 1.5 }],
+  });
+
+  // Normal path variety alone must NOT trigger block/challenge
+  for (let i = 0; i < 8; i++) {
+    const r = engine.observe("198.51.100.1", `/docs/page-${i}`, 1000 + i * 500, { method: "GET", userAgent: "Mozilla/5.0" });
+    assert.equal(r.blocked, false, "Benign path diversity must not block");
+    assert.equal(r.challenged, false, "Benign path diversity must not challenge");
+  }
+
+  // Probe paths + path changes MUST participate in scoring (fixes old bug!)
+  let probeDecision;
+  for (const p of ["/.env", "/.git/config", "/wp-login.php", "/adminer.php", "/phpinfo.php", "/.htaccess"]) {
+    probeDecision = engine.observe("198.51.100.2", p, 10_000, { method: "GET", userAgent: "curl/8.0" });
+  }
+  assert.ok(probeDecision.score > 5, "Probe sequence must accumulate risk score");
+  assert.ok(probeDecision.factors.probe_path > 0, "probe_path factor must be recorded");
+  assert.ok(probeDecision.pathChanges >= 5, "pathChanges must be tracked");
+
+  // Dedup dampens duplicate same-rule hits within cooldown window
+  const a1 = engine.attack("198.51.100.3", 20_000, { ruleId: "942100", category: "sqli", severity: "high", path: "/search" });
+  const a2 = engine.attack("198.51.100.3", 20_500, { ruleId: "942100", category: "sqli", severity: "high", path: "/search" });
+  assert.equal(a1.deduplicated, false);
+  assert.equal(a2.deduplicated, true);
+  assert.ok(a2.score - a1.score < 1.0, "Duplicate attack inside cooldown must be dampened");
+
+  // Poisoning resistance: fake normal requests cannot instantly erase attack score
+  const beforeNormal = engine.observe("198.51.100.3", "/ok", 21_000).score;
+  const afterNormal = engine.observe("198.51.100.3", "/ok2", 21_500).score;
+  assert.ok(afterNormal >= beforeNormal * 0.9, "Fake normal traffic must not wipe attack score");
+
+  // Policy update & rollback
+  const prevVersion = engine.getPolicyVersion();
+  engine.updatePolicy({ version: "2.0.0", threshold: 20 });
+  assert.equal(engine.getPolicyVersion(), "2.0.0");
+  engine.rollbackPolicy();
+  assert.equal(engine.getPolicyVersion(), prevVersion);
+
+  // Cross-node delta export & merge
+  const delta = engine.exportDelta(0);
+  assert.ok(delta.length > 0);
+  const peer = createAdaptiveRisk({ mode: "enforce", threshold: 10 });
+  assert.ok(peer.mergeRemoteState(delta, 25_000) > 0);
+}
+
+// 2. Active security challenge (Web Crypto HMAC-SHA256, key rotation, replay protection)
+{
+  const challenge = createChallengeEngine({
+    enabled: true,
+    activeKeyId: "k2",
+    keys: {
+      k1: "old-secret-key-at-least-16-bytes",
+      k2: "new-secret-key-at-least-16-bytes",
+    },
+    ttlMs: 30_000,
+    rateLimitMax: 5,
+  });
+
+  const issued = await challenge.issueChallenge({
+    identity: "198.51.100.5",
+    sessionBind: "sess123",
+    purpose: "browser",
+    scope: "/api/data",
+  }, 1000);
+  assert.equal(issued.issued, true);
+
+  // Wrong scope rejected
+  const badScope = await challenge.verifyChallengeToken(issued.token, {
+    sessionBind: "sess123",
+    purpose: "browser",
+    scope: "/other",
+  }, 2000);
+  assert.equal(badScope.valid, false);
+  assert.equal(badScope.reason, "scope_mismatch");
+
+  // Echoing the signed token alone is insufficient: solve the PoW challenge.
+  const echo = await challenge.verifyChallengeToken(issued.token, {
+    sessionBind: "sess123", purpose: "browser", scope: "/api/data",
+  }, 2000);
+  assert.equal(echo.valid, false);
+  assert.equal(echo.reason, "missing_or_invalid_proof");
+  let proof;
+  for (let i = 0; i < 200_000; i++) {
+    const candidate = i.toString(36);
+    const bytes = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${issued.token}:${candidate}`)));
+    if (bytes[0] === 0 && (bytes[1] & 0xf0) === 0) { proof = candidate; break; }
+  }
+  assert.ok(proof, "Must solve bounded browser challenge");
+  // Valid PoW + signed token accepted once
+  const ok = await challenge.verifyChallengeToken(issued.token, {
+    sessionBind: "sess123",
+    purpose: "browser",
+    scope: "/api/data", proof,
+  }, 2000);
+  assert.equal(ok.valid, true);
+
+  // Replay rejected
+  const replay = await challenge.verifyChallengeToken(issued.token, {
+    sessionBind: "sess123",
+    purpose: "browser",
+    scope: "/api/data", proof,
+  }, 2500);
+  assert.equal(replay.valid, false);
+  assert.equal(replay.reason, "replayed_nonce");
+}
+
+// 3. CVE virtual patching (CRUD, verified gate, user>upstream priority, rollback)
+{
+  const vp = createVirtualPatchEngine({ enabled: true });
+  // Unverified candidate MUST NOT block even if mode: "enforce"
+  vp.upsertPatch({
+    id: "cand-1",
+    cveId: "CVE-2026-9999",
+    source: "upstream",
+    verified: false,
+    mode: "enforce",
+    target: "path",
+    pattern: "/exploit",
+  });
+  assert.equal(vp.inspect({ pathname: "/exploit" }), null);
+
+  // Verified patch blocks and marks temporaryMitigation
+  vp.upsertPatch({
+    id: "verified-1",
+    cveId: "CVE-2026-1234",
+    source: "user",
+    verified: true,
+    mode: "enforce",
+    target: "path",
+    pattern: "^/vuln/",
+    methods: ["POST"],
+  });
+  const missMethod = vp.inspect({ method: "GET", pathname: "/vuln/test" });
+  assert.equal(missMethod, null);
+  const hit = vp.inspect({ method: "POST", pathname: "/vuln/test" });
+  assert.equal(hit.enforced, true);
+  assert.equal(hit.temporaryMitigation, true);
+
+  // Rollback restores prior state
+  assert.equal(vp.rollback(), true);
+  assert.equal(vp.inspect({ method: "POST", pathname: "/vuln/test" }), null);
+}
+
+// 4. Distributed shared intelligence (privacy stripping, cross-validation, revocation, self-hosted server)
+{
+  const sanitized = sanitizeIntelSignal({
+    category: "sqli",
+    ruleId: "942100",
+    cveId: "CVE-2026-0001",
+    meta: { cookie: "secret", authorization: "Bearer abc", body: "raw", safeTag: "ok" },
+  }, "node-a");
+  assert.equal("cookie" in sanitized.meta, false);
+  assert.equal("authorization" in sanitized.meta, false);
+  assert.equal("body" in sanitized.meta, false);
+  assert.equal(sanitized.meta.safeTag, "ok");
+
+  const intel = createSharedIntelClient({
+    uploadEnabled: true,
+    subscribeEnabled: true,
+    autoApplyMode: "high_confidence_block",
+    minSourcesForBlock: 2,
+    blockConfidenceThreshold: 0.7,
+    feedSigningSecret: "integration-test-feed-secret-32-bytes-minimum",
+  });
+  const r1 = intel.ingest({ sigHash: "deadbeef01", category: "sqli", sourceId: "n1", confidence: 0.95, actionHint: "block" });
+  assert.equal(r1.accepted, true);
+  // Only 1 source so far -> observe, not block
+  assert.equal(intel.lookup("deadbeef01").action, "observe");
+  // Second independent source corroborates -> block
+  intel.ingest({ sigHash: "deadbeef01", category: "sqli", sourceId: "n2", confidence: 0.95, actionHint: "block" });
+  assert.equal(intel.lookup("deadbeef01").action, "block");
+  // Revocation immediately removes it
+  intel.revoke("deadbeef01");
+  assert.equal(intel.lookup("deadbeef01"), null);
+
+  // Smoke test self-hosted intel server
+  const server = createIntelServer({ host: "127.0.0.1", port: 0, adminToken: "adm-secret" });
+  const addr = await server.start();
+  try {
+    const res = await fetch(`http://127.0.0.1:${addr.port}/health`);
+    assert.equal(res.status, 200);
+  } finally {
+    await server.close();
+  }
+}
+
+// 5. Shield integration: non-attack 5xx MUST NOT penalize adaptiveRisk
+{
+  let riskCalls = 0;
+  const mockRisk = {
+    observe: () => ({ score: 0, blocked: false, challenged: false, rateLimited: false, action: "allow", reason: "normal", factors: {}, policyVersion: "1" }),
+    attack: () => { riskCalls += 1; },
+    recordChallengePass: () => {},
+    getStats: () => ({ mode: "enforce", trackedIdentities: 0 }),
+  };
+  const shield = createShield({
+    routes: [{ pattern: "/fail", target: "function:fail", methods: ["GET"] }],
+    waf: { enabled: true, mode: "block", engine: "crs" },
+  }, {
+    adaptiveRisk: mockRisk,
+    wafInspector: {
+      inspect: () => null,
+      inspectResponse: async () => ({ rule: { id: "seclang-response-size-limit" }, status: 502, target: "response" }),
+    },
+    functions: {
+      fail: async () => new Response("big", { status: 200 }),
+    },
+  });
+  const res = await shield.handle(new Request("https://example.com/fail"), { clientIp: "198.51.100.99" });
+  assert.equal(res.status, 502);
+  assert.equal(riskCalls, 0, "Non-attack response size limit MUST NOT penalize adaptiveRisk");
+}
+
+// 6. Shared intelligence must require independently corroborated signals and
+// a matching local CRS event before escalating monitor mode to blocking.
+{
+  const intel = createSharedIntelClient({
+    autoApplyMode: "high_confidence_block",
+    minSourcesForBlock: 2,
+    blockConfidenceThreshold: 0.7,
+  });
+  const signature = sanitizeIntelSignal({
+    category: "sqli", ruleId: "942100", pathTemplate: "/search",
+  }).sigHash;
+  const first = { sigHash: signature, category: "sqli", sourceId: "independent-a",
+    confidence: 0.99, actionHint: "block" };
+  intel.ingest(first);
+  const localInspector = {
+    inspect: ({ request }) => new URL(request.url).search.includes("UNION")
+      ? { rule: { id: "942100" }, target: "query", status: 403 }
+      : null,
+  };
+  const shield = createShield({
+    routes: [{ pattern: "/search", target: "function:ok", methods: ["GET"] }],
+    waf: { enabled: true, mode: "monitor", engine: "crs" },
+  }, { sharedIntel: intel, wafInspector: localInspector,
+    functions: { ok: async () => new Response("ok") } });
+  const request = () => new Request("https://example.com/search?q=UNION+SELECT");
+  const before = await shield.handle(request(), { clientIp: "198.51.100.22" });
+  assert.equal(before.status, 200, "One source must not impose a shared-intel block");
+  intel.ingest({ ...first, sourceId: "independent-b" });
+  const after = await shield.handle(request(), { clientIp: "198.51.100.22" });
+  assert.equal(after.status, 403, "Two authenticated feed sources plus CRS hit should block");
+  assert.equal(shield.getStats().blockedSharedIntel, 1);
+  const normal = await shield.handle(new Request("https://example.com/search"), {
+    clientIp: "198.51.100.22",
+  });
+  assert.equal(normal.status, 200, "Shared intel must not block unmatched requests");
+}
+
+// 6. CVE body detection must remain active in complete CRS mode.
+{
+  const shield = createShield({
+    routes: [{ pattern: "/post", target: "function:ok", methods: ["POST"] }],
+    waf: { enabled: true, mode: "block", engine: "crs" },
+    virtualPatches: { enabled: true, patches: [{
+      id: "body-patch", cveId: "CVE-2026-1234", source: "user", verified: true,
+      mode: "enforce", target: "body", pattern: "malicious-payload"
+    }] },
+  }, {
+    wafInspector: { inspect: () => null },
+    functions: { ok: async () => new Response("ok") },
+  });
+  const res = await shield.handle(new Request("https://example.com/post", {
+    method: "POST", body: "malicious-payload", headers: {"content-type":"text/plain"},
+  }), { clientIp: "198.51.100.100" });
+  assert.equal(res.status, 403, "CVE body patch must inspect bounded bytes in full CRS mode");
+}
+
+console.log(JSON.stringify({ ok: true, suites: ["adaptive-risk", "challenge", "virtual-patch", "shared-intel", "shared-intel-shield", "shield-integration"] }));

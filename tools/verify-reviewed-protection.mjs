@@ -63,3 +63,13 @@ test('L0 approved cap acts only after full inbound inspection and does not becom
  assert.deepEqual([inbound,outbound,worked],[6,5,5]);
 });
 
+
+test('slightly early reviewed snapshot becomes active at issue time, never before',()=>{
+ let now=NOW; const limiter=createReviewedProtection({now:()=>now});
+ const env=that(1,NOW+1000,NOW+90_000);
+ const call=()=>limiter.check({routeId:'read',clientIp:'192.0.2.1',env});
+ for(let i=0;i<6;i++)assert.equal(call().allowed,true);
+ assert.equal(limiter.status().version,0);now+=1000;
+ for(let i=0;i<4;i++)assert.equal(call().allowed,true);
+ assert.equal(call().allowed,false);assert.equal(limiter.status().version,1);
+});

@@ -1,0 +1,62 @@
+name: Scheduled Rule and CVE Sync
+on:
+  schedule:
+    # Weekly Sunday 03:00 UTC
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      apply_crs_sync:
+        description: "Synchronize complete OWASP CRS rules"
+        required: false
+        default: "true"
+      apply_cve_sync:
+        description: "Synchronize CVE research candidates (observe-only)"
+        required: false
+        default: "true"
+
+permissions:
+  contents: write
+
+jobs:
+  sync-verified-rules:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --no-package-lock --no-audit --no-fund
+      - name: Verify existing runtime and security mechanisms
+        run: |
+          npm run audit:runtime
+          node tools/verify-security-mechanisms.mjs
+      - name: Synchronize and validate complete OWASP CRS
+        if: ${{ inputs.apply_crs_sync != 'false' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          npm run build:crs
+          node tools/sync-native-seclang.mjs
+          npm run test:crs
+      - name: Check CVE feeds (research candidates only, never auto-blocked)
+        if: ${{ inputs.apply_cve_sync != 'false' }}
+        run: |
+          node tools/sync-cve-patches.mjs
+
+      - name: Validate synchronized rules and runtime
+        run: |
+          npm run test:crs
+          node tools/verify-security-mechanisms.mjs
+          npm run build:esa
+      - name: Commit validated upstream rules to main
+        run: |
+          git add -A rules/
+          if ! git diff --cached --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "chore: synchronize validated CRS and CVE candidate rules"
+            git push origin HEAD:main
+          fi

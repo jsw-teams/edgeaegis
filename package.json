@@ -1,6 +1,6 @@
 {
   "name": "edgeaegis",
-  "version": "2026.12.24",
+  "version": "2026.12.28",
   "description": "Edge firewall and reverse proxy with the complete native SecLang and OWASP CRS engine.",
   "license": "Apache-2.0",
   "repository": {
@@ -23,6 +23,7 @@
     "scr/seclang",
     "rules/seclang-bundle.json",
     "rules/seclang-upstreams.json",
+    "tools/audit-runtime-dependencies.mjs",
     "tools/build-error-pages.mjs",
     "tools/build-crs-bundle.mjs",
     "tools/build-netlify.mjs",
@@ -30,16 +31,16 @@
     "tools/copy-seclang-assets.mjs",
     "tools/fetch-with-retry.mjs",
     "tools/sync-native-seclang.mjs",
+    "tools/sync-cve-patches.mjs",
     "tools/verify-base64-transforms.mjs",
     "tools/verify-form-entries.mjs",
     "tools/verify-full-crs.mjs",
+    "tools/verify-ip-groups.mjs",
+    "tools/verify-regex-prefilter.mjs",
     "tools/verify-regex-alternatives.mjs",
-    "tools/verify-adaptive-protection.mjs",
-    "tools/verify-adaptive-integration.mjs",
     "tools/verify-function-runtime.mjs",
     "tools/verify-upstream-waf-api.mjs",
-    "tools/verify-reviewed-protection.mjs",
-    "tools/verify-regex-prefilter.mjs",
+    "tools/verify-security-mechanisms.mjs",
     "tsconfig.json",
     "tsconfig.build.json",
     "functions",
@@ -50,17 +51,25 @@
     "aegis.config.js",
     "docs",
     "README.md",
+    "README.zh-CN.md",
     "LICENSE",
-    "NOTICE"
+    "NOTICE",
+    "esa.jsonc",
+    "tools/build-esa.mjs",
+    "tools/verify-adaptive-protection.mjs",
+    "tools/verify-adaptive-integration.mjs",
+    "tools/verify-reviewed-protection.mjs",
+    "tools/bench-defensive-baseline.mjs",
+    "tools/build-crs-prefilter-plans.mjs"
   ],
   "exports": {
     ".": "./src/index.js",
     "./shield": "./src/shield.js",
-    "./adaptive-protection": "./src/adaptive-protection.js",
-    "./reviewed-protection": "./src/reviewed-protection.js",
-    "./function-registry": "./src/function-registry.js",
-    "./upstream-waf-api": "./src/upstream-waf-api.js",
-    "./runtime": "./src/adapters/shared-runtime.js",
+    "./adaptive-risk": "./src/adaptive-risk.js",
+    "./challenge": "./src/challenge.js",
+    "./virtual-patch": "./src/virtual-patch.js",
+    "./shared-intel": "./src/shared-intel.js",
+    "./intel-server": "./src/intel-server.js",
     "./error-pages": "./src/error-pages.js",
     "./proxy": "./src/proxy.js",
     "./tools/build-error-pages": "./tools/build-error-pages.mjs",
@@ -79,7 +88,12 @@
     "./adapters/edgeone": "./src/adapters/edgeone.js",
     "./adapters/vercel": "./src/adapters/vercel.js",
     "./adapters/netlify": "./src/adapters/netlify.js",
-    "./adapters/edge": "./src/adapters/generic-edge.js"
+    "./adapters/edge": "./src/adapters/generic-edge.js",
+    "./adaptive-protection": "./src/adaptive-protection.js",
+    "./reviewed-protection": "./src/reviewed-protection.js",
+    "./runtime": "./src/adapters/shared-runtime.js",
+    "./function-registry": "./src/function-registry.js",
+    "./upstream-waf-api": "./src/upstream-waf-api.js"
   },
   "scripts": {
     "dev": "node src/cli.js dev",
@@ -92,29 +106,35 @@
     "build:vercel": "node src/cli.js build vercel",
     "build:netlify": "node tools/build-netlify.mjs",
     "build:edgeone": "node src/cli.js build edgeone",
-    "build:esa": "node src/cli.js build esa",
+    "build:esa": "node tools/build-esa.mjs",
     "doctor": "node src/cli.js doctor",
     "bench": "node src/cli.js bench",
-    "build:crs": "node tools/clean-build.mjs && node ./node_modules/typescript/lib/tsc.js -p tsconfig.build.json && node tools/build-crs-bundle.mjs && node tools/copy-seclang-assets.mjs",
+    "build:crs": "node tools/clean-build.mjs && node ./node_modules/typescript/lib/tsc.js -p tsconfig.build.json && node tools/build-crs-bundle.mjs && node tools/build-crs-prefilter-plans.mjs && node ./node_modules/typescript/lib/tsc.js -p tsconfig.build.json && node tools/build-crs-prefilter-plans.mjs --check && node tools/copy-seclang-assets.mjs",
     "test:crs": "node tools/verify-full-crs.mjs",
+    "test:security": "node tools/verify-security-mechanisms.mjs",
     "rules:sync": "npm run build:crs && node tools/sync-native-seclang.mjs",
+    "cve:sync": "node tools/sync-cve-patches.mjs",
     "audit:runtime": "node tools/audit-runtime-dependencies.mjs",
-    "test": "npm run audit:runtime && npm run test:adaptive && npm run build:crs && npm run test:regex && npm run test:base64 && npm run test:form && npm run test:ip-groups && npm run test:reviewed && npm run test:functions && npm run test:upstream-waf && npm run test:crs",
-    "test:adaptive": "node tools/verify-adaptive-protection.mjs && node tools/verify-adaptive-integration.mjs",
-    "test:reviewed": "node tools/verify-reviewed-protection.mjs",
-    "test:functions": "node tools/verify-function-runtime.mjs",
+    "test": "npm run audit:runtime && npm run test:adaptive && npm run test:function-runtime && npm run test:upstream-waf && npm run build:crs && npm run test:regex && npm run test:regex-alternatives && npm run test:base64 && npm run test:form && npm run test:ip-groups && npm run test:security && npm run test:crs",
+    "test:regex": "node tools/verify-regex-prefilter.mjs",
+    "test:regex-alternatives": "node tools/verify-regex-alternatives.mjs",
+    "test:function-runtime": "node --test tools/verify-function-runtime.mjs",
     "test:upstream-waf": "node tools/verify-upstream-waf-api.mjs",
-    "test:regex": "node tools/verify-regex-prefilter.mjs && node tools/verify-regex-alternatives.mjs",
     "test:base64": "node tools/verify-base64-transforms.mjs",
     "test:form": "node tools/verify-form-entries.mjs",
-    "test:ip-groups": "node tools/verify-ip-groups.mjs"
+    "test:ip-groups": "node tools/verify-ip-groups.mjs",
+    "deploy:esa": "npm run build:esa && esa-cli deploy",
+    "test:adaptive": "node tools/verify-adaptive-protection.mjs && node tools/verify-adaptive-integration.mjs && node tools/verify-reviewed-protection.mjs"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.12",
     "esbuild": "^0.28.2",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
-    "wrangler": "^4.169.0"
+    "wrangler": "^4.173.1"
+  },
+  "optionalDependencies": {
+    "@vercel/functions": "^4.0.7"
   },
   "keywords": [
     "waf",
@@ -123,10 +143,8 @@
     "seclang",
     "reverse-proxy",
     "cloudflare-workers",
+    "aliyun-esa",
     "high-concurrency",
     "security"
-  ],
-  "optionalDependencies": {
-    "@vercel/functions": "^4.0.7"
-  }
+  ]
 }

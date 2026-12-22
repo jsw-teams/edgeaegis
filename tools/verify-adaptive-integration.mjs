@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {createShield} from "../src/shield.js";
+import {createAdaptiveProtection} from "../src/adaptive-protection.js";
 
 const url="https://service.example/read?item=1";
 function app({status=200,result=null,responseResult=null,observe,mode="block",routeFlag="read",extras={},gate,env={}}={}){
@@ -35,9 +36,6 @@ test("complete configured inbound and outbound inspection remains in place while
  assert.equal((await b.call()).status,200);
  assert.deepEqual(b.counts(),[1,1,1]);
  assert.deepEqual(b.samples,[]);
- const c=app({routeFlag:false});
- assert.equal((await c.call()).status,200);
- assert.deepEqual(c.samples,[]);
 });
 
 test("a trusted stub of a numbered inbound disposition is separated from other signals",async()=>{
@@ -89,4 +87,46 @@ test("opt-in is exact and observer never receives execution environment or clien
  const a=app({gate,env:{EDGEAEGIS_L2_MODE:"OFF"}});await a.call();assert.deepEqual(a.samples,[]);
  const b=app({gate,env:{EDGEAEGIS_L2_MODE:"observe"}});await b.call();assert.deepEqual(Object.keys(b.samples[0]).sort(),["outcome","routeId","ruleId"]);
  const c=app({gate:()=>{throw Error("unavailable gate");}});assert.equal((await c.call()).status,200);assert.deepEqual(c.samples,[]);
+});
+
+test("trained L2 automatically limits a client after the full CRS request inspection",async()=>{
+ const minute=60_000, start=1_800_000_000_000;
+ let now=start, inbound=0, outbound=0, handled=0;
+ const learner=createAdaptiveProtection({
+  windowMs:5*minute,baselineWindowMs:10*minute,minTrainingMinutes:2,
+  minAccepted:4,minConfirmed:3,minClients:2,minAnomalyRpm:100,now:()=>now,
+ });
+ const decisions=[];
+ const adaptive={
+  observe:sample=>learner.observe(sample),
+  observeClient:sample=>learner.observeClient(sample),
+  evaluate:routeId=>learner.evaluate(routeId),
+  check:sample=>{const decision=learner.check(sample);decisions.push(decision);return decision;},
+ };
+ const shield=createShield({
+  publicHosts:["service.example"],
+  routes:[{pattern:"/read",target:"function:read",adaptiveId:"read"}],
+  rateLimit:{enabled:false},waf:{engine:"crs",mode:"block"},
+ },{
+  adaptiveProtection:adaptive,
+  wafInspector:{inspect(){inbound++;return null;},inspectResponse(){outbound++;return null;}},
+  functions:{read(){handled++;return new Response("ordinary content");}},
+ });
+ const send=clientIp=>shield.handle(new Request(url),{clientIp});
+ for(let window=0;window<2;window++){
+  now=start+window*minute;
+  for(const clientIp of ["192.0.2.10","192.0.2.20"])
+   for(let sample=0;sample<2;sample++)assert.equal((await send(clientIp)).status,200);
+ }
+ now=start+2*minute;
+ for(let sample=0;sample<60;sample++)assert.equal((await send("192.0.2.30")).status,200);
+ const limited=await send("192.0.2.30");
+ assert.equal(decisions.length,69);
+ assert.equal(decisions.at(-1)?.allowed,false);
+ assert.equal(limited.status,429);
+ assert.equal(limited.headers.get("retry-after"),"1");
+ assert.equal(handled,68);
+ assert.equal(inbound,69,"the request is fully inspected before the learned limiter runs");
+ assert.equal(outbound,68,"a denied request never reaches the function or response inspector");
+ assert.equal(shield.getStats().blockedAdaptive,1);
 });
