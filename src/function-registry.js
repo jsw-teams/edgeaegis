@@ -1,6 +1,67 @@
 const FUNCTION_NAME = /^[a-z][A-Za-z0-9._-]{0,63}$/;
 const projectedEnvironments = new WeakMap();
 
+function pluginUnavailable() {
+  return new Response(JSON.stringify({ error: "temporarily_unavailable" }), {
+    status: 503,
+    headers: { "cache-control": "no-store", "content-type": "application/json" },
+  });
+}
+
+/**
+ * Register a trusted function plugin without loading its module at gateway
+ * startup. Only a configured route can invoke one of the returned handlers.
+ * Successful module initialization is shared by all handlers in the plugin.
+ * Loader and handler failures stay inside that plugin and return a generic 503.
+ */
+export function createLazyFunctionModules(load, names) {
+  if (typeof load !== "function") throw new TypeError("function plugin loader must be a function");
+  if (!Array.isArray(names) || names.length === 0 || names.length > 64 ||
+      names.some((name) => typeof name !== "string" || !FUNCTION_NAME.test(name)) ||
+      new Set(names).size !== names.length) {
+    throw new TypeError("function plugin names must be unique valid function names");
+  }
+
+  let loaded;
+  let pending;
+  const modules = Object.create(null);
+  for (const name of names) {
+    modules[name] = async (...args) => {
+      try {
+        if (!loaded) {
+          if (!pending) {
+            let attempt;
+            attempt = Promise.resolve().then(load).then((candidate) => {
+              if (!candidate || typeof candidate !== "object" || Array.isArray(candidate))
+                throw new TypeError("function plugin loader must return a handler object");
+              const validated = Object.create(null);
+              for (const exportedName of names) {
+                if (!Object.hasOwn(candidate, exportedName) || typeof candidate[exportedName] !== "function")
+                  throw new TypeError(`function plugin is missing handler: ${exportedName}`);
+                validated[exportedName] = candidate[exportedName];
+              }
+              loaded = Object.freeze(validated);
+              return loaded;
+            }).catch((error) => {
+              if (pending === attempt) pending = undefined;
+              throw error;
+            });
+            pending = attempt;
+          }
+          await pending;
+        }
+        const response = await loaded[name](...args);
+        if (!response || typeof response.status !== "number" || !response.headers)
+          return pluginUnavailable();
+        return response;
+      } catch {
+        return pluginUnavailable();
+      }
+    };
+  }
+  return Object.freeze(modules);
+}
+
 /**
  * Build an immutable registry from statically imported, deployment-trusted
  * modules. Routes may select a name at runtime; request data never becomes

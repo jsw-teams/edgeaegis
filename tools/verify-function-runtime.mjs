@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createFunctionRegistry } from "../src/function-registry.js";
+import { createFunctionRegistry, createLazyFunctionModules } from "../src/function-registry.js";
 import { createShield } from "../src/shield.js";
 import { generateTransactionUuid } from "../scr/seclang/index.js";
 
@@ -30,6 +30,49 @@ test("function dispatch uses only static own registry entries", async () => {
   assert.equal(response.status, 500);
   assert.match(await response.text(), /function_not_found/);
   assert.throws(() => createShield({ routes: [{ pattern: "/", target: "function:bad name" }] }), /invalid function name/);
+});
+
+test("lazy function plugins load only on their route and isolate module failures", async () => {
+  let loads = 0;
+  const plugin = createLazyFunctionModules(async () => {
+    loads++;
+    if (loads === 1) throw new Error("private plugin loader detail");
+    return {
+      dquery: async () => Response.json({ service: "dquery" }),
+      dqueryStats: async () => { throw new Error("private plugin request detail"); },
+    };
+  }, ["dquery", "dqueryStats"]);
+  const shield = createShield({
+    routes: [
+      { pattern: "/health", target: "function:health" },
+      { pattern: "/connect/dquery", target: "function:dquery" },
+      { pattern: "/connect/stats", target: "function:dqueryStats" },
+    ],
+    rateLimit: { enabled: false },
+    waf: { engine: "crs" },
+  }, {
+    functions: createFunctionRegistry({
+      health: async () => Response.json({ status: "ok" }),
+      ...plugin,
+    }),
+    wafInspector: inspector,
+  });
+
+  assert.deepEqual(await (await shield.handle(new Request("https://unit.example/health"))).json(), { status: "ok" });
+  assert.equal(loads, 0, "unrelated routes must not load a plugin");
+  const failed = await shield.handle(new Request("https://unit.example/connect/dquery"));
+  assert.equal(failed.status, 503);
+  assert.equal(failed.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await failed.json(), { error: "upstream_error" });
+  assert.equal(loads, 1);
+
+  assert.deepEqual(await (await shield.handle(new Request("https://unit.example/health"))).json(), { status: "ok" });
+  assert.deepEqual(await (await shield.handle(new Request("https://unit.example/connect/dquery"))).json(), { service: "dquery" });
+  const failedHandler = await shield.handle(new Request("https://unit.example/connect/stats"));
+  assert.equal(failedHandler.status, 503);
+  assert.deepEqual(await failedHandler.json(), { error: "upstream_error" });
+  assert.deepEqual(await (await shield.handle(new Request("https://unit.example/connect/dquery"))).json(), { service: "dquery" });
+  assert.equal(loads, 2, "a successful plugin module is shared by its handlers");
 });
 
 test("function execution receives only route-granted bindings and capabilities", async () => {
