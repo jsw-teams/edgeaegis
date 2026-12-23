@@ -16,3 +16,4 @@ export { createReviewedProtection, createReviewedPolicySnapshot, createReviewedR
 export { createSharedRuntime } from "./adapters/shared-runtime.js";
 export { createFunctionRegistry, createFunctionContext } from "./function-registry.js";
 export { createUpstreamWafApi } from "./upstream-waf-api.js";
+export { createWafApiHandler, wafApiHandlerLimits } from "./waf-api-handler.js";
