@@ -1,12 +1,15 @@
 /** Minimal SHA-1 for the SecLang sha1 transformation (not for security decisions). */
 export function sha1(input: Uint8Array): Uint8Array {
-  const bitLength = BigInt(input.length) * 8n;
+  // Uint8Array lengths keep this byte count exactly representable as a Number.
+  let bitLength = input.length * 8;
   const paddedLength = Math.ceil((input.length + 9) / 64) * 64;
   const padded = new Uint8Array(paddedLength);
   padded.set(input);
   padded[input.length] = 0x80;
-  for (let index = 0; index < 8; index++)
-    padded[paddedLength - 1 - index] = Number((bitLength >> BigInt(index * 8)) & 0xffn);
+  for (let index = 0; index < 8; index++) {
+    padded[paddedLength - 1 - index] = bitLength % 256;
+    bitLength = Math.floor(bitLength / 256);
+  }
 
   const state = new Uint32Array([0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0]);
   const words = new Uint32Array(80);
