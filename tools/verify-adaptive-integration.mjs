@@ -4,7 +4,7 @@ import {createShield} from "../src/shield.js";
 import {createAdaptiveProtection} from "../src/adaptive-protection.js";
 
 const url="https://service.example/read?item=1";
-function app({status=200,result=null,responseResult=null,observe,mode="block",routeFlag="read",extras={},gate,env={}}={}){
+function app({status=200,result=null,responseResult=null,observe,mode="block",routeFlag="read",extras={},env={}}={}){
  const events=[];
  const samples=[];
  let incoming=0, outgoing=0, arrived=0;
@@ -14,7 +14,6 @@ function app({status=200,result=null,responseResult=null,observe,mode="block",ro
   rateLimit:{enabled:false},waf:{engine:"crs",mode},...extras,
  };
  const shield=createShield(config,{
-  adaptiveProtectionEnabled:gate,
   adaptiveProtection:{observe:observe??(sample=>samples.push(sample)),evaluate:()=>[]},
   wafInspector:{
    inspect:()=>{incoming++;return result;},
@@ -82,11 +81,11 @@ test("bad or failing optional observer does not change application response or i
 });
 
 
-test("opt-in is exact and observer never receives execution environment or client data",async()=>{
- const gate=env=>env?.EDGEAEGIS_L2_MODE==="observe";
- const a=app({gate,env:{EDGEAEGIS_L2_MODE:"OFF"}});await a.call();assert.deepEqual(a.samples,[]);
- const b=app({gate,env:{EDGEAEGIS_L2_MODE:"observe"}});await b.call();assert.deepEqual(Object.keys(b.samples[0]).sort(),["outcome","routeId","ruleId"]);
- const c=app({gate:()=>{throw Error("unavailable gate");}});assert.equal((await c.call()).status,200);assert.deepEqual(c.samples,[]);
+test("L2 learning ignores mode bindings and never receives request data",async()=>{
+ const a=app({env:{EDGEAEGIS_L2_MODE:"off"}});
+ await a.call();
+ assert.deepEqual(Object.keys(a.samples[0]).sort(),["outcome","routeId","ruleId"]);
+ assert.equal(a.samples[0].routeId,"read");
 });
 
 test("trained L2 automatically limits a client after the full CRS request inspection",async()=>{
@@ -112,7 +111,7 @@ test("trained L2 automatically limits a client after the full CRS request inspec
   wafInspector:{inspect(){inbound++;return null;},inspectResponse(){outbound++;return null;}},
   functions:{read(){handled++;return new Response("ordinary content");}},
  });
- const send=clientIp=>shield.handle(new Request(url),{clientIp});
+ const send=clientIp=>shield.handle(new Request(url),{clientIp,env:{EDGEAEGIS_L2_MODE:"off"}});
  for(let window=0;window<2;window++){
   now=start+window*minute;
   for(const clientIp of ["192.0.2.10","192.0.2.20"])

@@ -106,7 +106,7 @@ export function createReviewedProtection({now=Date.now}={}) {
   }
   return {
     check({routeId,clientIp,env}={}) {
-      if ((env?.EDGEAEGIS_L2_MODE !== undefined && env.EDGEAEGIS_L2_MODE !== "enforce") || !routeId) return PASS;
+      if (!routeId) return PASS;
       const raw=env.EDGEAEGIS_L2_POLICY;
       const t=now();
       if (!isInt(t) || t < 0) return PASS;

@@ -28,8 +28,6 @@ export function createSharedRuntime(wafInspector, options = {}) {
     wafInspector,
     autoAdaptiveIds: true,
     adaptiveProtection,
-    adaptiveProtectionEnabled: (env) => env?.EDGEAEGIS_L2_MODE !== "off",
-    adaptiveEnforcementEnabled: (env) => env?.EDGEAEGIS_L2_MODE === undefined || env?.EDGEAEGIS_L2_MODE === "enforce",
     onAdaptiveReport: (report, context) => {
       console.info("edgeaegis_l2_review", JSON.stringify(report));
       upstreamWafApi.publish(report, {

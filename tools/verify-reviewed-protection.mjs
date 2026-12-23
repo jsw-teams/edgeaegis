@@ -5,7 +5,7 @@ import {createShield} from '../src/shield.js';
 
 const NOW=1_800_000_000_000;
 function that(version, issuedAt=NOW, expiresAt=NOW+60_000, policies=[{routeId:'read',burst:4,refillPerSec:1,evidenceId:'review-001'}]) {
- return {EDGEAEGIS_L2_MODE:'enforce',EDGEAEGIS_L2_POLICY:JSON.stringify({version,issuedAt,expiresAt,policies})};
+ return {EDGEAEGIS_L2_POLICY:JSON.stringify({version,issuedAt,expiresAt,policies})};
 }
 
 test('bounded temporary scope and client isolation; rollback is a new empty version',()=>{
@@ -16,7 +16,7 @@ test('bounded temporary scope and client isolation; rollback is a new empty vers
  assert.equal(check(that(1),'192.0.2.2').allowed,true);
  assert.equal(check(that(1),'192.0.2.1','health').allowed,true);
  assert.equal(check(that(1),'').allowed,true);
- assert.equal(check({...that(1),EDGEAEGIS_L2_MODE:'observe'}).allowed,true);
+ assert.equal(check({...that(1),EDGEAEGIS_L2_MODE:'off'}).allowed,false);
  now+=1000;assert.equal(check().allowed,true);
  assert.equal(check().allowed,false);
  assert.equal(check(that(2,NOW,NOW+60_000,[])).allowed,true);
@@ -76,7 +76,7 @@ test('slightly early reviewed snapshot becomes active at issue time, never befor
 
 test('new route snapshots merge with active routes and expire independently',()=>{
  let now=NOW;const limiter=createReviewedProtection({now:()=>now});
- const snapshot=(version,expiresAt,routeId)=>({EDGEAEGIS_L2_MODE:'enforce',EDGEAEGIS_L2_POLICY:JSON.stringify({
+ const snapshot=(version,expiresAt,routeId)=>({EDGEAEGIS_L2_POLICY:JSON.stringify({
   version,issuedAt:NOW,expiresAt,policies:[{routeId,burst:4,refillPerSec:1,evidenceId:`review-${version}`}]
  })});
  const first=snapshot(1,NOW+60_000,'read');

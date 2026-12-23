@@ -77,11 +77,10 @@ async function main(which, perBatch, batches) {
     route.routes[0].adaptiveId="inventory";
   }
   const now=Date.now();
-  const env={EDGEAEGIS_L2_MODE:l2Mode,EDGEAEGIS_L2_POLICY:JSON.stringify({version:1,issuedAt:now,expiresAt:now+60_000,
+  const env={EDGEAEGIS_L2_POLICY:JSON.stringify({version:1,issuedAt:now,expiresAt:now+60_000,
     policies:[{routeId:"inventory",burst:500,refillPerSec:500,evidenceId:"benign-benchmark"}]})};
   const app = createShield(route, {
     adaptiveProtection,reviewedProtection,
-    adaptiveProtectionEnabled: e=>e?.EDGEAEGIS_L2_MODE==="observe"||e?.EDGEAEGIS_L2_MODE==="enforce",
     wafInspector: inspector,
     functions: {
       upstreamFixture: async request => {

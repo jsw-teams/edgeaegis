@@ -102,14 +102,6 @@ export function createShield(config = {}, runtime = {}) {
   if (adaptive != null && (typeof adaptive.observe !== "function" || typeof adaptive.evaluate !== "function")) {
     throw new TypeError("runtime.adaptiveProtection requires observe() and evaluate()");
   }
-  const adaptiveEnabled = runtime.adaptiveProtectionEnabled;
-  if (adaptiveEnabled != null && typeof adaptiveEnabled !== "function") {
-    throw new TypeError("runtime.adaptiveProtectionEnabled must be a function");
-  }
-  const adaptiveEnforcementEnabled = runtime.adaptiveEnforcementEnabled;
-  if (adaptiveEnforcementEnabled != null && typeof adaptiveEnforcementEnabled !== "function") {
-    throw new TypeError("runtime.adaptiveEnforcementEnabled must be a function");
-  }
   const onAdaptiveReport = typeof runtime.onAdaptiveReport === "function" ? runtime.onAdaptiveReport : null;
   const reportedAdaptiveEvidence = new Set();
   const router = createRouter(config.routes || [], config.proxy || {}, {
@@ -172,21 +164,6 @@ export function createShield(config = {}, runtime = {}) {
     } catch {
       // Optional observer failures never affect local inspection or the response.
     }
-  }
-
-  function getAdaptiveRouteId(routeId, env) {
-    if (!adaptive || !routeId) return undefined;
-    try {
-      return !adaptiveEnabled || adaptiveEnabled(env) === true ? routeId : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
-  function shouldEnforceAdaptive(env) {
-    if (!adaptiveEnforcementEnabled) return true;
-    try { return adaptiveEnforcementEnabled(env) === true; }
-    catch { return false; }
   }
 
   function safeEventEnv(env) {
@@ -542,7 +519,7 @@ export function createShield(config = {}, runtime = {}) {
       const adaptiveEligible = (adaptive || reviewed) && route.adaptiveId && wafInspector && !skipWaf && waf.mode === "block" &&
         (!request.body || (route.bodyInspection !== "passthrough" && waf.inspectBody)) &&
         request.method !== "OPTIONS" && !rateLimitExempt;
-      let adaptiveRouteId = adaptiveEligible ? getAdaptiveRouteId(route.adaptiveId, ctx.env) : undefined;
+      let adaptiveRouteId = adaptiveEligible ? route.adaptiveId : undefined;
       if (!skipWaf && waf.enabled) {
         let bodyText = "";
         const hasBody = request.method !== "GET" && request.method !== "HEAD";
@@ -709,8 +686,7 @@ export function createShield(config = {}, runtime = {}) {
 
       // 7. 分发目标：本地业务函数 vs 上游反向代理
       let reviewedPolicyApplied = false;
-      if (reviewed && adaptiveEligible &&
-          (ctx.env?.EDGEAEGIS_L2_MODE === undefined || ctx.env.EDGEAEGIS_L2_MODE === "enforce")) {
+      if (reviewed && adaptiveEligible) {
         let decision;
         try { decision = reviewed.check({ routeId: route.adaptiveId, clientIp, env: ctx.env }); }
         catch { /* An optional control-plane effect cannot weaken the existing policy or force an outage. */ }
@@ -722,8 +698,7 @@ export function createShield(config = {}, runtime = {}) {
           return makeBlockedResponse(request, 429, "adaptive_rate_exceeded", "adaptive-reviewed", decision.retryAfter);
         }
       }
-      if (!reviewedPolicyApplied && adaptive && typeof adaptive.check === "function" && adaptiveRouteId &&
-          shouldEnforceAdaptive(ctx.env)) {
+      if (!reviewedPolicyApplied && adaptive && typeof adaptive.check === "function" && adaptiveRouteId) {
         let decision;
         try { decision = adaptive.check({ routeId: adaptiveRouteId, clientIp }); }
         catch { /* The bounded learned limiter cannot weaken the full CRS path. */ }
