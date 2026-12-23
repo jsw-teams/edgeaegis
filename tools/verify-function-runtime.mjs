@@ -2,8 +2,16 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createFunctionRegistry } from "../src/function-registry.js";
 import { createShield } from "../src/shield.js";
+import { generateTransactionUuid } from "../scr/seclang/index.js";
 
 const inspector = { inspect: () => null, inspectResponse: () => null };
+
+test("SecLang transaction IDs use secure UUID sources without mutating platform crypto", () => {
+  const fixedRandom = Object.freeze({ getRandomValues: (bytes) => bytes.fill(255) });
+  assert.equal(generateTransactionUuid(fixedRandom), "ffffffff-ffff-4fff-bfff-ffffffffffff");
+  assert.equal(Object.hasOwn(fixedRandom, "randomUUID"), false);
+  assert.throws(() => generateTransactionUuid(Object.freeze({})), /cryptographically secure random source/);
+});
 
 test("function dispatch uses only static own registry entries", async () => {
   assert.throws(() => createFunctionRegistry({ "not safe": () => new Response() }), /invalid function module/);
