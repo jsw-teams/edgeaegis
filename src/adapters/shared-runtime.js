@@ -34,7 +34,7 @@ export function createSharedRuntime(wafInspector, options = {}) {
       console.info("edgeaegis_l2_review", JSON.stringify(report));
       upstreamWafApi.publish(report, {
         env: context?.env,
-        executionContext: context?.executionContext,
+        executionContext: context?.executionContext || context?.ctx,
         onPolicy: (policy) => reviewedProtection.installPolicy(policy),
       });
     },

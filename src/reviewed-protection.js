@@ -24,7 +24,7 @@ function readPolicy(raw, now, allowShortFuture = false) {
         typeof p.refillPerSec !== "number" || !Number.isFinite(p.refillPerSec) ||
         p.refillPerSec < 0.01 || p.refillPerSec > 500 ||
         typeof p.evidenceId !== "string" || !EVIDENCE.test(p.evidenceId)) return null;
-    policies.set(p.routeId,{burst:p.burst, refillPerSec:p.refillPerSec, clients:new BoundedLRU(512)});
+    policies.set(p.routeId,{burst:p.burst, refillPerSec:p.refillPerSec, expiresAt:data.expiresAt, clients:new BoundedLRU(512)});
   }
   return { version:data.version, issuedAt:data.issuedAt, expiresAt:data.expiresAt, policies };
 }
@@ -68,6 +68,29 @@ export function createReviewedRollbackSnapshot({ version, reviewedAt } = {}) {
 export function createReviewedProtection({now=Date.now}={}) {
   if (typeof now !== "function") throw new TypeError("now must be a function");
   let lastRaw, active, pending, version=0, rejected=false;
+  function activate(incoming, t) {
+    if (!incoming || incoming.expiresAt <= t) return false;
+    if (incoming.policies.size === 0) {
+      active=incoming;
+      version=incoming.version;
+      return true;
+    }
+    const policies = new Map();
+    if (active && active.expiresAt > t) {
+      for (const [routeId, rule] of active.policies) {
+        if (rule.expiresAt > t) policies.set(routeId, rule);
+      }
+    }
+    for (const [routeId, rule] of incoming.policies) {
+      policies.delete(routeId);
+      policies.set(routeId, rule);
+    }
+    while (policies.size > 16) policies.delete(policies.keys().next().value);
+    const expiresAt = Math.max(...[...policies.values()].map((rule) => rule.expiresAt));
+    active={version:incoming.version,issuedAt:incoming.issuedAt,expiresAt,policies};
+    version=incoming.version;
+    return true;
+  }
   function install(raw,t=now()) {
     if (typeof raw !== "string" || !isInt(t) || t < 0) return false;
     if (raw===lastRaw) return !rejected;
@@ -76,7 +99,7 @@ export function createReviewedProtection({now=Date.now}={}) {
     rejected=!policy || policy.version<=version;
     pending=rejected ? undefined : policy;
     if (pending && t>=pending.issuedAt) {
-      if (pending.expiresAt>t) { active=pending; version=pending.version; }
+      activate(pending,t);
       pending=undefined;
     }
     return !rejected;
@@ -89,12 +112,12 @@ export function createReviewedProtection({now=Date.now}={}) {
       if (!isInt(t) || t < 0) return PASS;
       if (typeof raw === "string" && raw.length > 0) install(raw,t);
       if (pending && t>=pending.issuedAt) {
-        if (pending.expiresAt>t) { active=pending; version=pending.version; }
+        activate(pending,t);
         pending=undefined;
       }
       if (!active || active.expiresAt<=t) return PASS;
       const rule=active.policies.get(routeId);
-      if (!rule) return PASS;
+      if (!rule || rule.expiresAt<=t) return PASS;
       const key=identity(clientIp);
       if (!key) return PASS;
       let client=rule.clients.get(key);

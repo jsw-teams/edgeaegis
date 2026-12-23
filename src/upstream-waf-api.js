@@ -2,6 +2,21 @@ const BINDING_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
 const ROUTE_ID = /^[a-z][a-z0-9._-]{0,63}$/;
 const EVIDENCE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$/;
 const MAX_REPLY_BYTES = 16 * 1024;
+const MAX_REQUEST_BYTES = 4096;
+const encoder = new TextEncoder();
+
+function hex(bytes) {
+  return Array.from(bytes, (value) => value.toString(16).padStart(2, "0")).join("");
+}
+
+async function sign(secret, timestamp, body) {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) throw new Error("webcrypto_unavailable");
+  const key = await subtle.importKey("raw", encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const signature = await subtle.sign("HMAC", key, encoder.encode(`${timestamp}.${body}`));
+  return `sha256=${hex(new Uint8Array(signature))}`;
+}
 
 function normalizeConfig(raw = {}) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw))
@@ -58,22 +73,48 @@ async function readSmallJson(response) {
 function eventPayload(service, report) {
   if (!report || typeof report !== "object" || !ROUTE_ID.test(report.routeId || "") ||
       !EVIDENCE_ID.test(report.evidenceId || "")) return null;
+  const integer = (value) => Number.isSafeInteger(value) && value >= 0 ? value : 0;
+  const finite = (value) => typeof value === "number" && Number.isFinite(value) ? value : 0;
   const payload = {
+    action: "l2_report",
     schema: "edgeaegis.l2.v1",
     service,
     routeId: report.routeId,
     evidenceId: report.evidenceId,
-    model: report.model,
-    training: report.training,
-    baseline: report.baseline,
+    model: report.model === "route-client-p95-mad-v1" ? report.model : "unknown",
+    training: {
+      complete: report.training?.complete === true,
+      observedMinutes: integer(report.training?.observedMinutes),
+      requiredMinutes: integer(report.training?.requiredMinutes),
+      acceptedRequests: integer(report.training?.acceptedRequests),
+      distinctClients: integer(report.training?.distinctClients),
+    },
+    baseline: {
+      medianRpm: finite(report.baseline?.medianRpm),
+      madRpm: finite(report.baseline?.madRpm),
+      thresholdRpm: finite(report.baseline?.thresholdRpm),
+      currentRpm: finite(report.baseline?.currentRpm),
+      sampleMinutes: integer(report.baseline?.sampleMinutes),
+    },
     anomalyDetected: report.anomalyDetected === true,
     confirmedRuleIds: Array.isArray(report.confirmedRuleIds)
-      ? report.confirmedRuleIds.filter((id) => /^\d{1,12}$/.test(String(id))).slice(0, 8)
+      ? report.confirmedRuleIds.map((id) => String(id).replace(/^seclang-/, ""))
+        .filter((id) => /^\d{1,12}$/.test(id)).slice(0, 8)
       : [],
-    ...(report.suggestedPolicy ? { suggestedPolicy: report.suggestedPolicy } : {}),
+    ...(report.suggestedPolicy && report.suggestedPolicy.routeId === report.routeId &&
+      EVIDENCE_ID.test(report.suggestedPolicy.evidenceId || "") ? {
+        suggestedPolicy: {
+          routeId: report.routeId,
+          burst: report.suggestedPolicy.burst,
+          refillPerSec: report.suggestedPolicy.refillPerSec,
+          windowSeconds: report.suggestedPolicy.windowSeconds,
+          evidenceId: report.suggestedPolicy.evidenceId,
+          expiresAt: report.suggestedPolicy.expiresAt,
+        },
+      } : {}),
   };
   const body = JSON.stringify(payload);
-  return body.length <= MAX_REPLY_BYTES ? body : null;
+  return encoder.encode(body).byteLength <= MAX_REQUEST_BYTES ? body : null;
 }
 
 function conservativePolicy(policy) {
@@ -104,21 +145,24 @@ export function createUpstreamWafApi(raw = {}, { fetchImpl = globalThis.fetch, t
     try { token = tokenProvider ? tokenProvider(env) : env[config.tokenBinding]; }
     catch { return; }
     const body = eventPayload(config.service, report);
-    if (typeof token !== "string" || token.length < 1 || token.length > 8192 || !body) return;
+    if (typeof token !== "string" || token.length < 32 || token.length > 8192 || !body) return;
 
     const controller = new AbortController();
     let timer;
     const task = (async () => {
       try {
         timer = setTimeout(() => controller.abort(new Error("upstream_waf_timeout")), config.timeoutMs);
+        const timestamp = String(Math.floor(Date.now() / 1000));
+        const signature = await sign(token, timestamp, body);
         const response = await fetchImpl(config.endpoint, {
           method: "POST",
           redirect: "error",
           signal: controller.signal,
           headers: {
-            authorization: `Bearer ${token}`,
             "content-type": "application/json",
             "x-edgeaegis-service": config.service,
+            "x-edgeaegis-timestamp": timestamp,
+            "x-edgeaegis-signature": signature,
           },
           body,
         });

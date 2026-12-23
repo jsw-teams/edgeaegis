@@ -73,3 +73,21 @@ test('slightly early reviewed snapshot becomes active at issue time, never befor
  for(let i=0;i<4;i++)assert.equal(call().allowed,true);
  assert.equal(call().allowed,false);assert.equal(limiter.status().version,1);
 });
+
+test('new route snapshots merge with active routes and expire independently',()=>{
+ let now=NOW;const limiter=createReviewedProtection({now:()=>now});
+ const snapshot=(version,expiresAt,routeId)=>({EDGEAEGIS_L2_MODE:'enforce',EDGEAEGIS_L2_POLICY:JSON.stringify({
+  version,issuedAt:NOW,expiresAt,policies:[{routeId,burst:4,refillPerSec:1,evidenceId:`review-${version}`}]
+ })});
+ const first=snapshot(1,NOW+60_000,'read');
+ const second=snapshot(2,NOW+120_000,'write');
+ const call=(env,routeId)=>limiter.check({routeId,clientIp:'192.0.2.1',env});
+ for(let i=0;i<4;i++)assert.equal(call(first,'read').allowed,true);
+ assert.equal(call(first,'read').allowed,false);
+ assert.equal(call(second,'write').allowed,true);
+ assert.equal(call(second,'read').allowed,false);
+ now+=60_001;
+ assert.equal(call(second,'read').allowed,true);
+ for(let i=0;i<4;i++)assert.equal(call(second,'write').allowed,true);
+ assert.equal(call(second,'write').allowed,false);
+});

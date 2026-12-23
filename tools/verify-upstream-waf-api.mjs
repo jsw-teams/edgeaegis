@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { createUpstreamWafApi } from "../src/upstream-waf-api.js";
 import { createReviewedProtection } from "../src/reviewed-protection.js";
 
@@ -24,14 +25,14 @@ test("upstream connector sends bounded aggregated evidence and accepts a version
         policies: [{ routeId: "api", burst: 60, refillPerSec: 1, evidenceId: "l2:api:abc" }],
       } });
     },
-    tokenProvider: () => "secret-token",
+    tokenProvider: () => "test-shared-webhook-secret-at-least-32-bytes",
   });
   const report = {
     routeId: "api",
     evidenceId: "l2:api:abc",
     model: "robust-baseline-v1",
     anomalyDetected: true,
-    confirmedRuleIds: ["932100", "invalid"],
+    confirmedRuleIds: ["seclang-932100", "invalid"],
     suggestedPolicy: { burst: 4, refillPerSec: 1 },
   };
   connector.publish(report, {
@@ -42,13 +43,17 @@ test("upstream connector sends bounded aggregated evidence and accepts a version
   assert.equal(tasks.length, 1);
   await tasks[0];
   assert.equal(sent.url, "https://waf-control.example/v1/edgeaegis/events");
-  assert.equal(sent.init.headers.authorization, "Bearer secret-token");
+  assert.equal(sent.init.headers.authorization, undefined);
   const payload = JSON.parse(sent.init.body);
+  assert.equal(payload.action, "l2_report");
   assert.equal(payload.schema, "edgeaegis.l2.v1");
   assert.equal(payload.service, "api-prod");
   assert.deepEqual(payload.confirmedRuleIds, ["932100"]);
+  const expectedSignature = createHmac("sha256", "test-shared-webhook-secret-at-least-32-bytes")
+    .update(sent.init.headers["x-edgeaegis-timestamp"] + "." + sent.init.body).digest("hex");
+  assert.equal(sent.init.headers["x-edgeaegis-signature"], "sha256=" + expectedSignature);
   assert.equal(JSON.stringify(payload).includes("clientIp"), false);
-  assert.equal(JSON.stringify(payload).includes("secret-token"), false);
+  assert.equal(JSON.stringify(payload).includes("test-shared-webhook-secret"), false);
   for (let i = 0; i < 60; i++) assert.equal(limiter.check({ routeId: "api", clientIp: "192.0.2.1", env: {} }).allowed, true);
   assert.equal(limiter.check({ routeId: "api", clientIp: "192.0.2.1", env: {} }).allowed, false);
   now += 60_001;
@@ -77,7 +82,7 @@ test("remote policies below the learned L0 safety floor are ignored", async () =
     } }),
   });
   const task = connector.publish({ routeId: "api", evidenceId: "l2:api:abc" }, {
-    env: { EDGEAEGIS_UPSTREAM_WAF_TOKEN: "secret" },
+    env: { EDGEAEGIS_UPSTREAM_WAF_TOKEN: "test-shared-webhook-secret-at-least-32-bytes" },
     onPolicy: () => { installed = true; },
   });
   await task;
