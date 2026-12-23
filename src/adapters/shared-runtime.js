@@ -1,23 +1,29 @@
 import config from "../../aegis.config.js";
-import * as defaultFunctionModules from "../../functions/index.js";
 import { createShield } from "../shield.js";
-import { createAdaptiveProtection } from "../adaptive-protection.js";
-import { createReviewedProtection } from "../reviewed-protection.js";
-import { createFunctionRegistry } from "../function-registry.js";
-import { createUpstreamWafApi } from "../upstream-waf-api.js";
+import { createFunctionRegistry, createLazyFunctionModules } from "../function-registry.js";
+import { createFirewallModules } from "../firewall/modules.js";
 
 /** One firewall, learning model, and adaptive enforcement path for every platform and API. */
 export function createSharedRuntime(wafInspector, options = {}) {
   const runtimeConfig = options.config || config;
   const htmlErrors = options.htmlErrors || runtimeConfig.errorPages || {};
   const fetchImpl = options.fetchImpl;
-  const functionModules = options.functions || defaultFunctionModules;
-  const adaptiveProtection = createAdaptiveProtection(runtimeConfig.adaptiveProtection || {});
-  const reviewedProtection = createReviewedProtection();
-  const upstreamWafApi = createUpstreamWafApi(runtimeConfig.upstreamWafApi || {}, {
+  const functionNames = [...new Set((runtimeConfig.routes || [])
+    .map((route) => typeof route?.target === "string" && route.target.startsWith("function:")
+      ? route.target.slice("function:".length)
+      : undefined)
+    .filter(Boolean))];
+  const functionModules = options.functions || (functionNames.length
+    ? createLazyFunctionModules(() => import("../../functions/index.js"), functionNames)
+    : {});
+  const firewallModules = options.firewallModules || createFirewallModules(runtimeConfig, {
+    wafInspector,
     fetchImpl,
-    tokenProvider: options.upstreamWafTokenProvider,
+    upstreamWafTokenProvider: options.upstreamWafTokenProvider,
+    autoAdaptiveIds: true,
+    onModuleFailure: options.onModuleFailure,
   });
+  const { modules } = firewallModules;
   const functions = createFunctionRegistry(functionModules);
   const shieldConfig = {
     ...runtimeConfig,
@@ -25,18 +31,15 @@ export function createSharedRuntime(wafInspector, options = {}) {
   };
   const shield = createShield(shieldConfig, {
     functions,
-    wafInspector,
-    autoAdaptiveIds: true,
-    adaptiveProtection,
+    firewallModules,
     onAdaptiveReport: (report, context) => {
       console.info("edgeaegis_l2_review", JSON.stringify(report));
-      upstreamWafApi.publish(report, {
+      modules["upstream-waf-api"].publish(report, {
         env: context?.env,
         executionContext: context?.executionContext || context?.ctx,
-        onPolicy: (policy) => reviewedProtection.installPolicy(policy),
+        onPolicy: (policy) => modules["reviewed-l0"].installPolicy(policy),
       });
     },
-    reviewedProtection,
     htmlErrors,
     ...(typeof options.onEvent === "function" ? { onEvent: options.onEvent } : {}),
   });

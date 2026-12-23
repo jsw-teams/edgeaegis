@@ -11,17 +11,11 @@
  * 7. 完整 OWASP CRS / SecLang 或显式选择的本地规则引擎（白名单与挑战通过均不跳过 CRS）
  * 8. 分发至同运行时业务函数或流式反向代理，响应检查与安全响应头
  */
-import { createAdaptiveRisk } from "./adaptive-risk.js";
-import { createChallengeEngine } from "./challenge.js";
-import { createVirtualPatchEngine } from "./virtual-patch.js";
-import { createSharedIntelClient, sanitizeIntelSignal } from "./shared-intel.js";
-import { RateLimiter } from "./lru.js";
-import { createWafEngine } from "./waf.js";
-import { createRouter } from "./router.js";
-import { createProxyHandler } from "./proxy.js";
+import { sanitizeIntelSignal } from "./shared-intel.js";
 import { createErrorPageResponse, validateErrorPage } from "./error-pages.js";
-import { compileIpGroups } from "./ip-groups.js";
 import { createFunctionContext } from "./function-registry.js";
+import { createFirewallModules } from "./firewall/modules.js";
+import { createRouter } from "./router.js";
 
 const UTF8_DECODER = new TextDecoder();
 const NOOP = () => {};
@@ -64,18 +58,29 @@ export function createShield(config = {}, runtime = {}) {
   }
 
   const publicHosts = new Set((config.publicHosts || []).map((h) => h.toLowerCase()));
-  const rateLimiter = new RateLimiter(config.rateLimit || {});
-  const adaptiveRisk = runtime.adaptiveRisk || createAdaptiveRisk(config.adaptiveRisk);
-  const challengeEngine = runtime.challengeEngine || createChallengeEngine(config.challenge);
-  const virtualPatchEngine = runtime.virtualPatchEngine || createVirtualPatchEngine(config.virtualPatches);
-  const sharedIntel = runtime.sharedIntel || createSharedIntelClient(config.sharedIntel);
-  const ipGroups = compileIpGroups(config.ipGroups || []);
+  const firewallRegistry = runtime.firewallModules || createFirewallModules(config, {
+    ...runtime,
+    // Validate static route configuration before module isolation. The unified
+    // platform entry already isolates individual malformed route rows here.
+    router: createRouter(config.routes || [], config.proxy || {}, {
+      autoAdaptiveIds: runtime.autoAdaptiveIds === true,
+    }),
+  });
+  const {
+    l0: rateLimiter,
+    risk: adaptiveRisk,
+    challenge: challengeEngine,
+    "virtual-patches": virtualPatchEngine,
+    "shared-intel": sharedIntel,
+    l1: ipGroups,
+    waf,
+    crs: wafInspector,
+    routing: router,
+    proxy,
+    l2: adaptive,
+    "reviewed-l0": reviewed,
+  } = firewallRegistry.modules;
   const crsEnabled = config.waf?.engine === "crs";
-  const lightWafConfig = crsEnabled
-    ? { ...(config.waf || {}), includeBuiltinRules: false }
-    : config.waf || {};
-  const waf = createWafEngine(lightWafConfig);
-  const wafInspector = crsEnabled ? runtime.wafInspector : null;
   // Derive custom-rule inspection requirements once per shield, not per request.
   const crsCustomRules = crsEnabled && Array.isArray(config.waf?.customRules)
     ? config.waf.customRules
@@ -90,28 +95,8 @@ export function createShield(config = {}, runtime = {}) {
   const hasCrsCustomHeaderRules = crsCustomRules.some((rule) =>
     rule && rule.id && rule.pattern instanceof RegExp && rule.target === "headers"
   );
-  if (config.waf?.engine === "crs" && typeof wafInspector?.inspect !== "function")
-    throw new Error("CRS mode was requested, but this adapter did not load a CRS inspector");
-  if (config.waf?.engine === "crs" && config.waf.enabled === false)
-    throw new Error("CRS mode cannot be disabled in a production shield");
-  const reviewed = runtime.reviewedProtection;
-  if (reviewed != null && typeof reviewed.check !== "function") {
-    throw new TypeError("runtime.reviewedProtection requires check()");
-  }
-  const adaptive = runtime.adaptiveProtection;
-  if (adaptive != null && (typeof adaptive.observe !== "function" || typeof adaptive.evaluate !== "function")) {
-    throw new TypeError("runtime.adaptiveProtection requires observe() and evaluate()");
-  }
   const onAdaptiveReport = typeof runtime.onAdaptiveReport === "function" ? runtime.onAdaptiveReport : null;
   const reportedAdaptiveEvidence = new Set();
-  const router = createRouter(config.routes || [], config.proxy || {}, {
-    autoAdaptiveIds: runtime.autoAdaptiveIds === true,
-  });
-  const proxy = createProxyHandler({
-    timeoutMs: limits.upstreamTimeoutMs,
-    ...(config.circuitBreaker || {}),
-    fetchImpl: runtime.fetch || globalThis.fetch
-  });
   const functions = runtime.functions || {};
   const securityHeaders = Object.entries(config.securityHeaders || {});
   const onEvent = typeof runtime.onEvent === "function" ? runtime.onEvent : null;
@@ -190,7 +175,8 @@ export function createShield(config = {}, runtime = {}) {
     blockedSharedIntel: 0,
     rejectedOverload: 0,
     proxied: 0,
-    functionCalls: 0
+    functionCalls: 0,
+    moduleUnavailable: 0,
   };
 
   function applySecurityHeaders(response, extraHeaders) {
@@ -402,6 +388,17 @@ export function createShield(config = {}, runtime = {}) {
       }
       if (!route.methods.has(request.method.toUpperCase())) {
         return applySecurityHeaders(Response.json({ error: "method_not_allowed" }, { status: 405 }));
+      }
+
+      // Module initialization failures are isolated. A failed required control
+      // blocks registered routes, while the outer route gate can still return
+      // the static 404 for paths that have no configured destination.
+      const failedCriticalModule = firewallRegistry.getCriticalFailure?.();
+      if (failedCriticalModule) {
+        stats.moduleUnavailable += 1;
+        const response = makeErrorResponse(request, 503, "firewall_temporarily_unavailable");
+        response.headers.set("retry-after", "1");
+        return response;
       }
 
       const routeMaxBodyBytes = route.maxBodyBytes ?? limits.maxBodyBytes;
@@ -774,6 +771,7 @@ export function createShield(config = {}, runtime = {}) {
       challenge: challengeEngine.getStats(),
       virtualPatches: virtualPatchEngine.getStats(),
       sharedIntel: sharedIntel.getStats(),
+      firewallModules: firewallRegistry.getStatus?.() || {},
     }),
     getAdaptiveReport: () => adaptive?.evaluate?.() ?? [],
   };
