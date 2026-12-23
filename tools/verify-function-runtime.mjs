@@ -7,9 +7,13 @@ import { generateTransactionUuid } from "../scr/seclang/index.js";
 const inspector = { inspect: () => null, inspectResponse: () => null };
 
 test("SecLang transaction IDs use secure UUID sources without mutating platform crypto", () => {
-  const fixedRandom = Object.freeze({ getRandomValues: (bytes) => bytes.fill(255) });
+  const randomUUID = () => { throw new Error("the unified path must use getRandomValues"); };
+  const fixedRandom = Object.freeze({
+    randomUUID,
+    getRandomValues: (bytes) => bytes.fill(255),
+  });
   assert.equal(generateTransactionUuid(fixedRandom), "ffffffff-ffff-4fff-bfff-ffffffffffff");
-  assert.equal(Object.hasOwn(fixedRandom, "randomUUID"), false);
+  assert.equal(fixedRandom.randomUUID, randomUUID);
   assert.throws(() => generateTransactionUuid(Object.freeze({})), /cryptographically secure random source/);
 });
 

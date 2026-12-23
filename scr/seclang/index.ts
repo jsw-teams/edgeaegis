@@ -37,7 +37,6 @@ export { createPCRE2Backend, PCRE2Error } from "./pcre2.js";
 export { compactSecLangFiles } from "./sources.js";
 
 export function generateTransactionUuid(webCrypto: Crypto | undefined = globalThis.crypto): string {
-  if (typeof webCrypto?.randomUUID === "function") return webCrypto.randomUUID();
   if (typeof webCrypto?.getRandomValues !== "function")
     throw new Error("SecLang requires a cryptographically secure random source for transaction IDs");
   const bytes = webCrypto.getRandomValues(new Uint8Array(16));
