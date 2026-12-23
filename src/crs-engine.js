@@ -220,6 +220,10 @@ export async function createCrsWaf(
   ]);
   const program = compileSecLang(source, {
     strict: true,
+    // Keep the complete rule graph, but compile PCRE2 expressions only when
+    // an executing CRS rule reaches them. This bounds isolate startup work
+    // and lets the engine cache each compiled expression for later requests.
+    lazyRegex: true,
     files: bundle.files,
     ...(precompiledStatements ? { precompiledStatements } : {}),
     regexBackend,
