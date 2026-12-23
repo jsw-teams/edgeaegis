@@ -198,7 +198,6 @@ export function createRouter(routes = [], proxyDefaults = {}, { autoAdaptiveIds 
       functionCapabilities: routeFunctionCapabilities,
       preserveHost: Boolean(raw.preserveHost),
       stripPrefix: Boolean(raw.stripPrefix),
-      bodyInspection: raw.bodyInspection === "passthrough" ? "passthrough" : "inspect",
       maxBodyBytes: raw.maxBodyBytes,
       timeoutMs: raw.timeoutMs,
       proxy: normalizeProxy(raw.proxy, routeProxyDefaults)

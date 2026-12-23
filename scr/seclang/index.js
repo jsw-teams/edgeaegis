@@ -1241,7 +1241,7 @@ function values(selector, request, tx, phase, context = {}) {
         context.bodyParseError = false;
         context.bodyErrorMessage = "";
         try {
-            const bodyByteString = request.bodyBytes
+            const bodyByteString = request.bodyBytes && processor === "URLENCODED"
                 ? (context.executionCache.requestBodyText ??= fromOctets(request.bodyBytes))
                 : undefined;
             context.body = parseBody(request.bodyText ?? "", headers, processor, request.bodyBytes, context.program?.requestBodyLimit, bodyByteString);

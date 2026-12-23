@@ -45,6 +45,7 @@ EdgeAegis 是零运行时第三方依赖的跨平台 Fetch API 应用防火墙�
 
 6. **自主 SecLang 执行引擎与打包优化（`scr/seclang/`、`tools/build-esa.mjs`）**
    - 完整保留 SecLang 语义（chain、TX、变量集、转换链、异常评分、排除、请求与响应阶段）。
+   - 所有已注册路由的请求体均进入完整 CRS。超过共享缓冲预算的请求按流分块读取，并串行占用一个大请求缓冲槽；检查完成后原样交给同运行时函数或代理。路由最大体积仍限制单次请求，CRS 请求体解析上限为 16 MiB。
    - 修复 `src/shield.js` 在自定义规则未针对 `headers` 时仍无谓拼接全部请求头字符串的问题。
    - `tools/build-esa.mjs` 输出结构化包体积、WASM 模块尺寸及 4 MB 软限制 / 5 MB 平台硬限制余量。
 
@@ -67,6 +68,7 @@ git push origin HEAD:main
 | --- | --- |
 | `npm run audit:runtime` | 校验零运行时第三方依赖 |
 | `npm run test:security` | 校验自适应风险、挑战、虚拟补丁、共享情报及 shield 集成 |
+| `npm run test:body-stream` | 校验大请求分块读取、完整检查、原字节回放和串行内存槽 |
 | `npm run test:ip-groups` | 校验 CIDR IP 组匹配 |
 | `npm run test` | 执行依赖审计、CRS 编译及全量测试 |
 | `npm run rules:sync` | 拉取、校验并编译最新 OWASP CRS 规则包 |

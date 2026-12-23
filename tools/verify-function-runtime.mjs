@@ -123,3 +123,31 @@ test("function execution receives only route-granted bindings and capabilities",
     pattern: "/proxy", target: "https://origin.example", functionBindings: ["DB"],
   }] }), /require a function target/);
 });
+
+test("business function wall time is recorded in bounded millisecond buckets", async () => {
+  const shield = createShield({
+    routes: [
+      { pattern: "/ok", target: "function:ok" },
+      { pattern: "/fail", target: "function:fail" },
+    ],
+    rateLimit: { enabled: false },
+    waf: { engine: "crs" },
+  }, {
+    functions: createFunctionRegistry({
+      ok: async () => Response.json({ ok: true }),
+      fail: async () => { throw new Error("private handler detail"); },
+    }),
+    wafInspector: inspector,
+  });
+
+  assert.equal((await shield.handle(new Request("https://unit.example/ok"))).status, 200);
+  assert.equal((await shield.handle(new Request("https://unit.example/fail"))).status, 500);
+  const runtime = shield.getStats().functionRuntime;
+  assert.equal(runtime.calls, 2);
+  assert.equal(runtime.failures, 1);
+  assert.ok(runtime.meanMs >= 0);
+  assert.ok(runtime.maxMs >= 0);
+  assert.ok(["<=0.1ms", "<=0.5ms", "<=1ms", "<=5ms", ">5ms"].includes(runtime.p95Bucket));
+  assert.ok(runtime.p95UpperBoundMs === null || [0.1, 0.5, 1, 5].includes(runtime.p95UpperBoundMs));
+  assert.equal(runtime.buckets.reduce((total, value) => total + value, 0), 2);
+});

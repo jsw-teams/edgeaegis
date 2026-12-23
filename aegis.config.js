@@ -17,8 +17,8 @@ export default {
 
   // 高并发与内存保护边界
   limits: {
-    maxBodyBytes: 1024 * 1024,       // 声明长度及 WAF 检查的请求体上限 1MB
-    maxBufferedBodyBytes: 16 * 1024 * 1024, // 每实例共享的请求和 CRS 响应检查缓冲预算
+    maxBodyBytes: 1024 * 1024,       // 默认请求体上限 1MB；路由可提高到完整 CRS 支持的 16MB
+    maxBufferedBodyBytes: 16 * 1024 * 1024, // 每实例共享缓冲预算；更大的单次请求串行分块读入
     maxUrlLength: 2048,              // URL 最大长度
     maxHeadersCount: 64,             // 标准化后的请求头名称数量上限
     maxConcurrentRequests: 128,      // 单实例最大并发请求数（超限返回 503 背压保护）
@@ -100,9 +100,13 @@ export default {
     enabled: true,
     mode: "block",                   // "block"（拦截并返回403）| "monitor"（仅记录放行）
     engine: "crs",
-    crs: { maxResponseBytes: 1024 * 1024, responseTooLarge: "reject" },
+    crs: {
+      maxResponseBytes: 1024 * 1024,
+      responseTooLarge: "reject",
+      maxRequestBodyBytes: 16 * 1024 * 1024,
+    },
     inspectBody: true,
-    // 规则完整运行在允许的请求体内；超过 maxBodyBytes 的请求直接返回 413。
+    // 路由可配置不同 maxBodyBytes；完整 CRS 支持的请求体上限为 16 MiB。
     allowPaths: [],
     allowIps: [],
     // 自定义扩展规则（小白也能 3 行写规则）

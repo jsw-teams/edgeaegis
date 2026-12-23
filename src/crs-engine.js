@@ -168,6 +168,7 @@ export async function createCrsWaf(
     injectionModule,
     maxResponseBytes = 1024 * 1024,
     responseTooLarge = "reject",
+    maxRequestBodyBytes = 16 * 1024 * 1024,
     allowedRequestContentTypes = [],
   } = {},
 ) {
@@ -178,6 +179,8 @@ export async function createCrsWaf(
     throw new RangeError("maxResponseBytes must be between 1 KiB and 16 MiB");
   if (responseTooLarge !== "reject" && responseTooLarge !== "truncate")
     throw new TypeError('responseTooLarge must be "reject" or "truncate"');
+  if (!Number.isSafeInteger(maxRequestBodyBytes) || maxRequestBodyBytes < 0 || maxRequestBodyBytes > 16 * 1024 * 1024)
+    throw new RangeError("maxRequestBodyBytes must be an integer from 0 to 16777216");
   if (!Array.isArray(allowedRequestContentTypes) || allowedRequestContentTypes.length > 32 ||
       allowedRequestContentTypes.some((type) => typeof type !== "string" ||
         !/^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/i.test(type)))
@@ -226,6 +229,7 @@ export async function createCrsWaf(
     lazyRegex: true,
     files: bundle.files,
     ...(precompiledStatements ? { precompiledStatements } : {}),
+    requestBodyLimit: maxRequestBodyBytes,
     regexBackend,
     detectors,
   });

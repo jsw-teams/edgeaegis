@@ -162,6 +162,9 @@ export function createShield(config = {}, runtime = {}) {
 
   let activeRequests = 0;
   let bufferedBodyBytes = 0;
+  let largeBodyBufferActive = false;
+  const bufferWaiters = [];
+  const largeBodyWaiters = [];
   const stats = {
     totalRequests: 0,
     blockedWaf: 0,
@@ -178,6 +181,44 @@ export function createShield(config = {}, runtime = {}) {
     functionCalls: 0,
     moduleUnavailable: 0,
   };
+  // Bounded process-local execution evidence. Timing only wraps the registered
+  // business handler, so CRS, upstream network time, and response streaming are
+  // not confused with function runtime.
+  const functionRuntime = { calls: 0, failures: 0, totalMs: 0, maxMs: 0, buckets: [0, 0, 0, 0, 0] };
+  function recordFunctionRuntime(durationMs, failed) {
+    const duration = Math.max(0, Number.isFinite(durationMs) ? durationMs : 0);
+    functionRuntime.calls += 1;
+    if (failed) functionRuntime.failures += 1;
+    functionRuntime.totalMs += duration;
+    functionRuntime.maxMs = Math.max(functionRuntime.maxMs, duration);
+    const bucket = duration <= 0.1 ? 0 : duration <= 0.5 ? 1 : duration <= 1 ? 2 : duration <= 5 ? 3 : 4;
+    functionRuntime.buckets[bucket] += 1;
+  }
+  function functionRuntimeSnapshot() {
+    const rank = Math.max(1, Math.ceil(functionRuntime.calls * 0.95));
+    let count = 0;
+    let p95UpperBoundMs = null;
+    let p95Bucket = null;
+    const bounds = [0.1, 0.5, 1, 5, null];
+    const labels = ["<=0.1ms", "<=0.5ms", "<=1ms", "<=5ms", ">5ms"];
+    for (let index = 0; index < functionRuntime.buckets.length; index++) {
+      count += functionRuntime.buckets[index];
+      if (count >= rank) {
+        p95UpperBoundMs = bounds[index];
+        p95Bucket = labels[index];
+        break;
+      }
+    }
+    return {
+      calls: functionRuntime.calls,
+      failures: functionRuntime.failures,
+      meanMs: functionRuntime.calls ? functionRuntime.totalMs / functionRuntime.calls : 0,
+      maxMs: functionRuntime.maxMs,
+      p95Bucket,
+      p95UpperBoundMs,
+      buckets: [...functionRuntime.buckets],
+    };
+  }
 
   function applySecurityHeaders(response, extraHeaders) {
     // Do not wrap an upgraded connection. The platform-owned WebSocket must be
@@ -220,8 +261,86 @@ export function createShield(config = {}, runtime = {}) {
     return true;
   }
 
+  function reserveBuffer(bytes, signal) {
+    if (signal?.aborted) return Promise.resolve(false);
+    if (tryReserveBuffer(bytes)) return Promise.resolve(true);
+    if (bytes > limits.maxBufferedBodyBytes) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const waiter = { bytes, signal, resolve, abort: undefined };
+      waiter.abort = () => {
+        const index = bufferWaiters.indexOf(waiter);
+        if (index >= 0) bufferWaiters.splice(index, 1);
+        signal?.removeEventListener("abort", waiter.abort);
+        resolve(false);
+      };
+      signal?.addEventListener("abort", waiter.abort, { once: true });
+      bufferWaiters.push(waiter);
+      drainBufferWaiters();
+    });
+  }
+
+  function drainBufferWaiters() {
+    for (let index = 0; index < bufferWaiters.length;) {
+      const waiter = bufferWaiters[index];
+      if (waiter.signal?.aborted) {
+        bufferWaiters.splice(index, 1);
+        waiter.signal?.removeEventListener("abort", waiter.abort);
+        waiter.resolve(false);
+        continue;
+      }
+      if (bufferedBodyBytes + waiter.bytes <= limits.maxBufferedBodyBytes) {
+        bufferWaiters.splice(index, 1);
+        waiter.signal?.removeEventListener("abort", waiter.abort);
+        bufferedBodyBytes += waiter.bytes;
+        waiter.resolve(true);
+        continue;
+      }
+      index++;
+    }
+  }
+
   function releaseBuffer(bytes) {
-    if (bytes > 0) bufferedBodyBytes -= bytes;
+    if (bytes > 0) {
+      bufferedBodyBytes -= bytes;
+      drainBufferWaiters();
+    }
+  }
+
+  function acquireLargeBodyBuffer(signal) {
+    if (signal?.aborted) return Promise.resolve(undefined);
+    return new Promise((resolve) => {
+      const waiter = { signal, resolve, abort: undefined };
+      waiter.abort = () => {
+        const index = largeBodyWaiters.indexOf(waiter);
+        if (index >= 0) largeBodyWaiters.splice(index, 1);
+        signal?.removeEventListener("abort", waiter.abort);
+        resolve(undefined);
+      };
+      signal?.addEventListener("abort", waiter.abort, { once: true });
+      largeBodyWaiters.push(waiter);
+      drainLargeBodyWaiters();
+    });
+  }
+
+  function drainLargeBodyWaiters() {
+    if (largeBodyBufferActive) return;
+    while (largeBodyWaiters.length) {
+      const waiter = largeBodyWaiters.shift();
+      waiter.signal?.removeEventListener("abort", waiter.abort);
+      if (waiter.signal?.aborted) {
+        waiter.resolve(undefined);
+        continue;
+      }
+      largeBodyBufferActive = true;
+      let released = false;
+      waiter.resolve(() => {
+        if (released) return;
+        released = true;
+        largeBodyBufferActive = false;
+        drainLargeBodyWaiters();
+      });
+      return;
+    }
   }
 
   function cancelBody(body) {
@@ -233,20 +352,45 @@ export function createShield(config = {}, runtime = {}) {
     }
   }
 
-  async function readBoundedBody(request, maxBytes) {
+  async function readBoundedBody(request, maxBytes, contentLengthHeader) {
     if (!request.body) return { bytes: new Uint8Array(0), release: () => {} };
+    const declaredLength = contentLengthHeader !== null && contentLengthHeader !== undefined && contentLengthHeader !== ""
+      ? Number(contentLengthHeader)
+      : undefined;
+    if (declaredLength !== undefined && Number.isSafeInteger(declaredLength) && declaredLength > maxBytes) {
+      cancelBody(request.body);
+      return { error: "payload_too_large" };
+    }
+
     const reader = request.body.getReader();
-    const chunks = [];
+    let chunks = declaredLength === undefined ? [] : undefined;
+    let direct = undefined;
     let total = 0;
     let reservation = 0;
+    let releaseLarge = undefined;
     let retained = false;
     const release = () => {
       if (reservation > 0) {
         releaseBuffer(reservation);
         reservation = 0;
       }
+      releaseLarge?.();
+      releaseLarge = undefined;
     };
     try {
+      if (declaredLength !== undefined && Number.isSafeInteger(declaredLength)) {
+        if (declaredLength > limits.maxBufferedBodyBytes) {
+          releaseLarge = await acquireLargeBodyBuffer(request.signal);
+          if (!releaseLarge) return { error: "request_aborted" };
+          direct = new Uint8Array(declaredLength);
+        } else {
+          if (declaredLength && !await reserveBuffer(declaredLength, request.signal))
+            return { error: "request_aborted" };
+          reservation = declaredLength;
+          direct = new Uint8Array(declaredLength);
+        }
+      }
+
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -254,25 +398,68 @@ export function createShield(config = {}, runtime = {}) {
           cancelBody(reader);
           return { error: "payload_too_large" };
         }
-        // Account for both the chunk list and the contiguous buffer built below.
-        // Keep the returned buffer reserved until the proxy/function finishes.
-        const extra = value.byteLength * 2;
-        if (!tryReserveBuffer(extra)) {
-          cancelBody(reader);
-          return { error: "body_buffer_budget" };
+
+        if (direct && total + value.byteLength <= direct.byteLength) {
+          direct.set(value, total);
+        } else {
+          if (direct) {
+            releaseLarge = releaseLarge || await acquireLargeBodyBuffer(request.signal);
+            if (!releaseLarge) return { error: "request_aborted" };
+            chunks = total ? [direct.subarray(0, total)] : [];
+            if (reservation) {
+              releaseBuffer(reservation);
+              reservation = 0;
+            }
+            direct = undefined;
+          }
+          if (!releaseLarge && total + value.byteLength > limits.maxBufferedBodyBytes) {
+            releaseLarge = await acquireLargeBodyBuffer(request.signal);
+            if (!releaseLarge) return { error: "request_aborted" };
+            if (reservation) {
+              releaseBuffer(reservation);
+              reservation = 0;
+            }
+          }
+          if (!releaseLarge && value.byteLength) {
+            if (!await reserveBuffer(value.byteLength, request.signal))
+              return { error: "request_aborted" };
+            reservation += value.byteLength;
+          }
+          chunks.push(value);
         }
-        reservation += extra;
         total += value.byteLength;
-        chunks.push(value);
       }
+
+      if (direct) {
+        const bytes = direct.subarray(0, total);
+        retained = true;
+        return { bytes, release };
+      }
+
+      // Unknown-length streams need a contiguous view for the complete CRS body
+      // parsers. If the second copy will not fit in the shared budget, switch to
+      // the serialized large-body slot instead of rejecting a valid upload.
+      if (!releaseLarge && total && !tryReserveBuffer(total)) {
+        releaseLarge = await acquireLargeBodyBuffer(request.signal);
+        if (!releaseLarge) return { error: "request_aborted" };
+        if (reservation) {
+          releaseBuffer(reservation);
+          reservation = 0;
+        }
+      } else if (!releaseLarge && total) {
+        reservation += total;
+      }
+
       const merged = new Uint8Array(total);
       let offset = 0;
       for (const chunk of chunks) {
         merged.set(chunk, offset);
         offset += chunk.byteLength;
       }
-      releaseBuffer(total);
-      reservation -= total;
+      if (!releaseLarge && total) {
+        releaseBuffer(total);
+        reservation -= total;
+      }
       retained = true;
       return { bytes: merged, release };
     } finally {
@@ -405,7 +592,7 @@ export function createShield(config = {}, runtime = {}) {
       const contentLengthHeader = request.headers.get("content-length");
       if (contentLengthHeader) {
         const len = Number(contentLengthHeader);
-        if (!Number.isFinite(len) || len < 0 || len > routeMaxBodyBytes) {
+        if (!Number.isSafeInteger(len) || len < 0 || len > routeMaxBodyBytes) {
           return makeErrorResponse(request, 413, "payload_too_large");
         }
       }
@@ -514,13 +701,13 @@ export function createShield(config = {}, runtime = {}) {
       let bodyBytes;
       // Neither review nor observation applies to uninspected routes, exemptions or preflight.
       const adaptiveEligible = (adaptive || reviewed) && route.adaptiveId && wafInspector && !skipWaf && waf.mode === "block" &&
-        (!request.body || (route.bodyInspection !== "passthrough" && waf.inspectBody)) &&
+        (!request.body || waf.inspectBody) &&
         request.method !== "OPTIONS" && !rateLimitExempt;
       let adaptiveRouteId = adaptiveEligible ? route.adaptiveId : undefined;
       if (!skipWaf && waf.enabled) {
         let bodyText = "";
         const hasBody = request.method !== "GET" && request.method !== "HEAD";
-        const inspectRequestBody = hasBody && waf.inspectBody && route.bodyInspection !== "passthrough";
+        const inspectRequestBody = hasBody && waf.inspectBody;
         if (inspectRequestBody) {
           const lightInspectionLimit = wafInspector ? routeMaxBodyBytes : Math.min(routeMaxBodyBytes, waf.maxInspectBodyBytes);
           const declaredLength = Number(request.headers.get("content-length"));
@@ -528,18 +715,13 @@ export function createShield(config = {}, runtime = {}) {
             cancelBody(request.body);
             return makeErrorResponse(request, 413, "body_inspection_limit");
           }
-          const buffered = await readBoundedBody(request, lightInspectionLimit);
+          const buffered = await readBoundedBody(request, lightInspectionLimit, contentLengthHeader);
+          if (buffered.error === "request_aborted") return makeErrorResponse(request, 400, "request_body_interrupted");
           if (buffered.error === "payload_too_large") {
             const reason = !wafInspector && lightInspectionLimit < limits.maxBodyBytes
               ? "body_inspection_limit"
               : "payload_too_large";
             return makeErrorResponse(request, 413, reason);
-          }
-          if (buffered.error === "body_buffer_budget") {
-            stats.rejectedOverload += 1;
-            const response = makeErrorResponse(request, 503, "body_buffer_capacity");
-            response.headers.set("retry-after", "1");
-            return response;
           }
           bodyBytes = buffered.bytes;
           releaseBodyReservation = buffered.release;
@@ -589,7 +771,7 @@ export function createShield(config = {}, runtime = {}) {
         }
 
         const inspection = wafInspector
-          ? { request, bodyBytes, clientIp, inspectBody: route.bodyInspection !== "passthrough" }
+          ? { request, bodyBytes, clientIp, inspectBody: true }
           : {
               pathname: url.pathname,
               search: url.search,
@@ -728,10 +910,21 @@ export function createShield(config = {}, runtime = {}) {
           method: request.method,
           signal: request.signal,
         });
-        const res = await fn(functionRequest, Object.freeze({
-          ...functionContext,
-          stats: Object.freeze({ ...stats }),
-        }));
+        const startedAt = globalThis.performance?.now?.() ?? Date.now();
+        let functionFailed = false;
+        let res;
+        try {
+          res = await fn(functionRequest, Object.freeze({
+            ...functionContext,
+            stats: Object.freeze({ ...stats }),
+          }));
+        } catch (error) {
+          functionFailed = true;
+          throw error;
+        } finally {
+          const finishedAt = globalThis.performance?.now?.() ?? Date.now();
+          recordFunctionRuntime(finishedAt - startedAt, functionFailed);
+        }
         return finalizeResponse(request, res, { clientIp, path: url.pathname, skipWaf, requestContext, riskMeta, adaptiveRouteId, runtimeContext: ctx });
       }
 
@@ -763,8 +956,11 @@ export function createShield(config = {}, runtime = {}) {
     },
     getStats: () => ({
       ...stats,
+      functionRuntime: functionRuntimeSnapshot(),
       activeRequests,
       bufferedBodyBytes,
+      largeBodyBufferActive,
+      largeBodyBufferWaiters: largeBodyWaiters.length,
       trackedIps: rateLimiter.trackedCount,
       bannedIps: rateLimiter.bannedCount,
       adaptiveRisk: adaptiveRisk.getStats(),

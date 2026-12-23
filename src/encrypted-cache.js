@@ -3,12 +3,11 @@ const decoder = new TextDecoder();
 const magic = Uint8Array.of(0x45, 0x41, 0x43, 0x32); // EAC2
 const nonceLength = 12;
 
-async function importEncryptionKey(secret) {
-  if (typeof secret !== "string" || encoder.encode(secret).byteLength < 32) {
+function importEncryptionKey(secret) {
+  if (typeof secret !== "string" || encoder.encode(secret).byteLength < 32)
     throw new TypeError("Encrypted cache keys must contain at least 32 UTF-8 bytes");
-  }
-  const material = await crypto.subtle.digest("SHA-256", encoder.encode(secret));
-  return crypto.subtle.importKey("raw", material, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  return crypto.subtle.digest("SHA-256", encoder.encode(secret))
+    .then((material) => crypto.subtle.importKey("raw", material, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]));
 }
 
 function cacheControl(headers) {
@@ -38,46 +37,37 @@ function unpackPayload(payload) {
   const metadataLength = new DataView(payload.buffer, payload.byteOffset, payload.byteLength).getUint32(0, false);
   if (metadataLength > payload.byteLength - 4) return null;
   let entries;
-  try {
-    entries = JSON.parse(decoder.decode(payload.subarray(4, 4 + metadataLength)));
-  } catch {
-    return null;
-  }
-  if (!Array.isArray(entries) || entries.some(entry => !Array.isArray(entry) || entry.length !== 2 ||
+  try { entries = JSON.parse(decoder.decode(payload.subarray(4, 4 + metadataLength))); }
+  catch { return null; }
+  if (!Array.isArray(entries) || entries.some((entry) => !Array.isArray(entry) || entry.length !== 2 ||
       typeof entry[0] !== "string" || typeof entry[1] !== "string")) return null;
   const headers = new Headers();
-  try {
-    for (const [name, value] of entries) headers.append(name, value);
-  } catch {
-    return null;
-  }
+  try { for (const [name, value] of entries) headers.append(name, value); }
+  catch { return null; }
   headers.delete("content-length");
   return { body: payload.subarray(4 + metadataLength), headers };
 }
 
 function hasMagic(bytes) {
-  return bytes.length >= magic.length + nonceLength + 16 &&
-    magic.every((value, index) => bytes[index] === value);
+  return bytes.length >= magic.length + nonceLength + 16 && magic.every((value, index) => bytes[index] === value);
 }
 
 async function discard(cache, request, stored) {
   await stored.body?.cancel().catch(() => {});
   if (typeof cache.delete === "function") {
-    try { await cache.delete(request); } catch { /* Cache cleanup must not block a fresh lookup. */ }
+    try { await cache.delete(request); } catch { /* Cache cleanup cannot block a later refresh. */ }
   }
 }
 
 /**
- * Encrypt cached response bodies and all response metadata with AES-GCM.
- * Only the bounded Cache-Control lifetime remains outside the ciphertext so
- * the platform cache can expire entries without changing deterministic keys.
- * Entries from earlier formats are treated as misses and deleted when the
- * backing store supports deletion.
+ * Encrypt shared cache bodies and response metadata with AES-GCM. The stable
+ * cache key and bounded Cache-Control lifetime remain usable by each platform;
+ * all other stored metadata is authenticated and encrypted. The caller owns
+ * the key and should keep it in its private runtime configuration.
  */
 export function createEncryptedCache(cache, secret) {
-  if (!cache || typeof cache.match !== "function" || typeof cache.put !== "function") {
+  if (!cache || typeof cache.match !== "function" || typeof cache.put !== "function")
     throw new TypeError("Encrypted cache requires match() and put() methods");
-  }
   const key = importEncryptionKey(secret);
 
   return Object.freeze({
@@ -90,7 +80,6 @@ export function createEncryptedCache(cache, secret) {
         await discard(cache, request, stored);
         return null;
       }
-
       const iv = envelope.subarray(magic.length, magic.length + nonceLength);
       const ciphertext = envelope.subarray(magic.length + nonceLength);
       let plaintext;
@@ -98,51 +87,40 @@ export function createEncryptedCache(cache, secret) {
         plaintext = await crypto.subtle.decrypt({
           name: "AES-GCM",
           iv,
-          additionalData: additionalData(request, stored.status, lifetime)
+          additionalData: additionalData(request, stored.status, lifetime),
         }, await key, ciphertext);
       } catch {
         await discard(cache, request, stored);
         return null;
       }
-
       const unpacked = unpackPayload(new Uint8Array(plaintext));
       if (!unpacked) {
         await discard(cache, request, stored);
         return null;
       }
-      return new Response(unpacked.body, {
-        status: stored.status,
-        statusText: stored.statusText,
-        headers: unpacked.headers
-      });
+      return new Response(unpacked.body, { status: stored.status, statusText: stored.statusText, headers: unpacked.headers });
     },
 
     async put(request, response) {
-      if (response.status !== 200 || response.headers.has("set-cookie")) {
+      if (response.status !== 200 || response.headers.has("set-cookie"))
         throw new TypeError("Encrypted cache only accepts cookie-free 200 responses");
-      }
       const lifetime = cacheControl(response.headers);
       const headers = new Headers(response.headers);
       headers.delete("content-length");
       const plaintext = packPayload(new Uint8Array(await response.clone().arrayBuffer()), headers);
       const iv = crypto.getRandomValues(new Uint8Array(nonceLength));
       const ciphertext = new Uint8Array(await crypto.subtle.encrypt({
-        name: "AES-GCM",
-        iv,
-        additionalData: additionalData(request, response.status, lifetime)
+        name: "AES-GCM", iv, additionalData: additionalData(request, response.status, lifetime),
       }, await key, plaintext));
       const envelope = new Uint8Array(magic.length + iv.length + ciphertext.length);
       envelope.set(magic);
       envelope.set(iv, magic.length);
       envelope.set(ciphertext, magic.length + iv.length);
-
-      // Cache-Control is the sole plaintext metadata required for bounded expiry.
-      const cacheHeaders = new Headers({ "cache-control": lifetime });
       return cache.put(request, new Response(envelope, {
         status: response.status,
         statusText: response.statusText,
-        headers: cacheHeaders
+        headers: { "cache-control": lifetime },
       }));
-    }
+    },
   });
 }

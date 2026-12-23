@@ -11,6 +11,7 @@ export async function createCrsWafFromFiles({
   bundlePath = defaultRules,
   maxResponseBytes,
   responseTooLarge,
+  maxRequestBodyBytes,
   allowedRequestContentTypes,
 } = {}) {
   const path = resolve(bundlePath);
@@ -24,6 +25,7 @@ export async function createCrsWafFromFiles({
     injectionModule,
     maxResponseBytes,
     responseTooLarge,
+    maxRequestBodyBytes,
     allowedRequestContentTypes,
   });
 }
