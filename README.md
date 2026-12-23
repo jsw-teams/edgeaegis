@@ -2,9 +2,6 @@
 
 [简体中文](README.zh-CN.md) | **English**
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/jsw-teams/edgeaegis)
-[![Open Aliyun ESA Console](https://img.shields.io/badge/Aliyun%20ESA-Console%20Import-orange)](https://esa.console.aliyun.com/)
-
 EdgeAegis is a zero-runtime-dependency Fetch API firewall and reverse proxy for edge workers and Node.js. All production adapters run the complete native SecLang/OWASP CRS ruleset with PCRE2 and libinjection WebAssembly engines.
 
 ## Requirements
@@ -53,10 +50,16 @@ EdgeAegis is a zero-runtime-dependency Fetch API firewall and reverse proxy for 
 
 ## Deployment
 
-- **Cloudflare Workers (One-Click Deploy)**: Click the Deploy to Cloudflare button above, or run `npm run build:crs:cloudflare && npm run deploy`.
-- **Alibaba Cloud ESA Pages (Console Import)**: [Open the ESA Console](https://esa.console.aliyun.com/) and import `jsw-teams/edgeaegis` (`main` branch). This is a console entry point, not a pre-filled one-click auth URL. The root `esa.jsonc` supplies `buildCommand: "npm run build:esa"` and `entry: "./dist/esa/worker.js"`. Enable the trusted `ali-real-client-ip` Managed Conversion header, and do **not** configure static assets that bypass the WAF.
-  - CLI alternative: `npm install && npm run deploy:esa` (requires `ESA_ACCESS_KEY_ID` / `ESA_ACCESS_KEY_SECRET` via `esa-cli login` or CI secrets).
-- **Vercel / Netlify / EdgeOne / Node.js / VPS**: See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+EdgeAegis uses one release path and one shared firewall runtime. Verify and release the package with:
+
+```sh
+npm test
+git push origin HEAD:main
+```
+
+The `main` push runs the release workflow, verifies supported Node versions, and publishes the new package to npm. App repositories then update the shared package version, run their existing checks, and push `main` through their GitHub deployment connection. The runtime, CRS bundle, L1/L2 protocol, and policy configuration stay shared across Cloudflare, ESA, EdgeOne, Vercel, Netlify, and Node deployments. A host entry only supplies trusted request metadata and the host's fetch context.
+
+For the one-time host connection and trusted client-IP source, see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 ## Commands
 
@@ -66,8 +69,6 @@ EdgeAegis is a zero-runtime-dependency Fetch API firewall and reverse proxy for 
 | `npm run test:security` | Verify adaptive risk, challenge, virtual patch, shared intel, and shield integration |
 | `npm run test:ip-groups` | Verify CIDR IP group matching |
 | `npm run test` | Run full dependency audit, CRS build, regex/base64/form/IP/security/CRS tests |
-| `npm run build:esa` | Build self-contained ESA ESM bundle (CRS + PCRE2 + libinjection + HTML) with size diagnostics |
-| `npm run build:crs:cloudflare` | Dry-run Cloudflare Workers full-CRS bundle |
 | `npm run rules:sync` | Fetch, verify, and compile latest OWASP CRS bundle |
 | `npm run cve:sync` | Run CVE virtual patch research sync (`--dry-run`, `--offline` supported) |
 

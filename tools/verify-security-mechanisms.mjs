@@ -12,6 +12,50 @@ import { createVirtualPatchEngine } from "../src/virtual-patch.js";
 import { createSharedIntelClient, sanitizeIntelSignal } from "../src/shared-intel.js";
 import { createIntelServer } from "../src/intel-server.js";
 import { createShield } from "../src/shield.js";
+import { compileSecLang, executeSecLang } from "../scr/seclang/index.js";
+
+// Compiled phase jumps must preserve SecLang skipAfter and skip semantics.
+{
+  const program = compileSecLang([
+    "SecRuleEngine On",
+    'SecRule REQUEST_URI "@contains /marker" "id:100,phase:1,pass,nolog,skipAfter:END-MARKER"',
+    'SecRule REQUEST_URI "@contains /marker" "id:101,phase:1,deny,status:417"',
+    "SecMarker END-MARKER",
+    'SecRule REQUEST_URI "@contains /marker" "id:102,phase:1,deny,status:418"',
+    'SecRule REQUEST_URI "@contains /id-target" "id:200,phase:1,pass,nolog,skipAfter:202"',
+    'SecRule REQUEST_URI "@contains /id-target" "id:201,phase:1,pass,nolog"',
+    'SecRule REQUEST_URI "@contains /id-target" "id:202,phase:1,deny,status:419"',
+    'SecRule REQUEST_URI "@contains /id-target" "id:203,phase:1,deny,status:420"',
+    'SecRule REQUEST_URI "@contains /missing-target" "id:300,phase:1,pass,nolog,skipAfter:MISSING"',
+    'SecRule REQUEST_URI "@contains /missing-target" "id:301,phase:1,deny,status:421"',
+    'SecRule REQUEST_URI "@contains /numeric-skip" "id:400,phase:1,pass,nolog,skip:2"',
+    'SecRule REQUEST_URI "@contains /numeric-skip" "id:401,phase:1,deny,status:422"',
+    'SecRule REQUEST_URI "@contains /numeric-skip" "id:402,phase:1,deny,status:423"',
+    'SecRule REQUEST_URI "@contains /numeric-skip" "id:403,phase:1,deny,status:424"',
+  ].join("\n"), { strict: true });
+  try {
+    const inspect = (path) => executeSecLang(program, {
+      url: `https://test.invalid${path}`,
+      method: "GET",
+      headers: new Headers(),
+    });
+    const marker = inspect("/marker");
+    assert.equal(marker.blocked, true);
+    assert.equal(marker.status, 418, "skipAfter must resume immediately after the marker");
+    assert.equal(marker.matched.at(-1), "102");
+    const ruleId = inspect("/id-target");
+    assert.equal(ruleId.blocked, true);
+    assert.equal(ruleId.status, 420, "skipAfter by rule ID must skip the target rule too");
+    assert.equal(ruleId.matched.at(-1), "203");
+    assert.equal(inspect("/missing-target").blocked, false, "a missing skip target skips the remainder of its phase");
+    const numeric = inspect("/numeric-skip");
+    assert.equal(numeric.blocked, true);
+    assert.equal(numeric.status, 424, "numeric skip counts executable rules");
+    assert.equal(numeric.matched.at(-1), "403");
+  } finally {
+    program.dispose();
+  }
+}
 
 // 1. Adaptive risk & cross-request behavioral correlation
 {

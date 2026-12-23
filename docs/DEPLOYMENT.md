@@ -19,18 +19,27 @@ npm run test:security
 npm test
 ```
 
-## Platform targets
+## Unified release and deployment
 
-| Platform | Entry / Config | Trusted Client IP Header | Build Command |
-| --- | --- | --- | --- |
-| Cloudflare Workers | `wrangler.jsonc` -> `src/adapters/cloudflare.js` | `cf-connecting-ip` | `npm run build:crs:cloudflare` |
-| Aliyun ESA Pages | `esa.jsonc` -> `dist/esa/worker.js` | `ali-real-client-ip` | `npm run build:esa` |
-| Tencent EdgeOne | `src/adapters/edgeone.js` | `eo-connecting-ip` | `npm run build:edgeone` |
-| Vercel | `vercel.json` -> `src/adapters/vercel.js` | `x-vercel-forwarded-for` | `npm run build:vercel` |
-| Netlify Edge | `netlify.toml` -> `dist/netlify/` | `x-nf-client-connection-ip` | `npm run build:netlify` |
-| Node.js / VPS / Docker | `Dockerfile` / `src/server.js` | Trusted proxy CIDR config | `npm run start` |
+Use one release sequence for the shared runtime and CRS bundle:
 
-Each adapter reads only its own platform's trusted header and never chains or falls back to arbitrary `X-Forwarded-For` or `X-Real-IP`.
+```sh
+npm test
+git push origin HEAD:main
+```
+
+The repository's `main` workflow validates the release and publishes the package to npm. App repositories then update the same package version, run their repository checks, and push `main` through the connected GitHub deployment workflow. This is the deployment command for both app repositories; their GitHub connection selects the configured host. The firewall engine, CRS, L1/L2 protocol, and policy are shared rather than forked per host.
+
+Each host still requires a one-time runtime entry and trusted client-IP source because its request context differs. These small ingress bindings call the same EdgeAegis runtime and cannot select a different rule set:
+
+| Host runtime | Trusted client-IP source |
+| --- | --- |
+| Cloudflare Workers | `cf-connecting-ip` |
+| Aliyun ESA Pages | Managed `ali-real-client-ip` header |
+| Tencent EdgeOne | `eo-connecting-ip` |
+| Vercel | `x-vercel-forwarded-for` |
+| Netlify Edge | `x-nf-client-connection-ip` |
+| Node.js / VPS / Docker | Explicit trusted proxy CIDRs |
 
 ## Aliyun ESA Pages notes
 

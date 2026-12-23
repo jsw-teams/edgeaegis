@@ -2,9 +2,6 @@
 
 **简体中文** | [English](README.md)
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/jsw-teams/edgeaegis)
-[![打开阿里云 ESA 控制台](https://img.shields.io/badge/Aliyun%20ESA-Console%20Import-orange)](https://esa.console.aliyun.com/)
-
 EdgeAegis 是零运行时第三方依赖的跨平台 Fetch API 应用防火墙与反向代理。所有生产适配器均运行完整的自主 SecLang / OWASP CRS 规则集，并内置 PCRE2 与 libinjection WebAssembly 引擎。
 
 ## 环境要求
@@ -53,10 +50,16 @@ EdgeAegis 是零运行时第三方依赖的跨平台 Fetch API 应用防火墙�
 
 ## 部署方式
 
-- **Cloudflare Workers（一键部署）**：点击上方 Deploy to Cloudflare 按钮，或执行 `npm run build:crs:cloudflare && npm run deploy`。
-- **阿里云 ESA Pages（控制台导入）**：前往 [阿里云 ESA 控制台](https://esa.console.aliyun.com/) 导入 `jsw-teams/edgeaegis` 的 `main` 分支。注意：该按钮为控制台入口，不是预填仓库的一键授权链接。根目录 `esa.jsonc` 自动配置 `buildCommand: "npm run build:esa"` 与 `entry: "./dist/esa/worker.js"`。请在站点中启用受信任的 `ali-real-client-ip` 托管转换请求头，且**不要**配置绕过 WAF 的静态资源路由。
-  - CLI 部署：`npm install && npm run deploy:esa`（需通过 `esa-cli login` 或 CI 注入 `ESA_ACCESS_KEY_ID` / `ESA_ACCESS_KEY_SECRET`）。
-- **Vercel / Netlify / EdgeOne / Node.js / VPS**：详见 [部署文档](docs/DEPLOYMENT.md)。
+EdgeAegis 使用统一的发布流程和共享防火墙运行时。先验证，再推送主分支：
+
+```sh
+npm test
+git push origin HEAD:main
+```
+
+推送 `main` 后，发布工作流会验证受支持的 Node 版本，并将新版本发布到 npm。应用仓库随后更新共享包版本、运行自身检查，再通过仓库已连接的 GitHub 部署工作流推送 `main`。Cloudflare、ESA、EdgeOne、Vercel、Netlify 和 Node 部署共享同一运行时、CRS 规则包、L1/L2 协议及策略配置；宿主入口只提供可信请求元数据与运行上下文。
+
+首次连接托管平台及可信客户端 IP 来源见[部署文档](docs/DEPLOYMENT.md)。
 
 ## 常用命令
 
@@ -66,8 +69,6 @@ EdgeAegis 是零运行时第三方依赖的跨平台 Fetch API 应用防火墙�
 | `npm run test:security` | 校验自适应风险、挑战、虚拟补丁、共享情报及 shield 集成 |
 | `npm run test:ip-groups` | 校验 CIDR IP 组匹配 |
 | `npm run test` | 执行依赖审计、CRS 编译及全量测试 |
-| `npm run build:esa` | 构建自包含 ESA ESM 产物（CRS + PCRE2 + libinjection + HTML）并输出体积诊断 |
-| `npm run build:crs:cloudflare` | Cloudflare Workers 完整 CRS 干跑构建 |
 | `npm run rules:sync` | 拉取、校验并编译最新 OWASP CRS 规则包 |
 | `npm run cve:sync` | 执行 CVE 虚拟补丁调研同步（支持 `--dry-run` 与 `--offline`） |
 

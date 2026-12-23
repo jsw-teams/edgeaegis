@@ -877,6 +877,29 @@ export function compileSecLang(
       executable.filter((item) => item.type === "marker" || item.actions.phase === phase),
     ]),
   );
+  // Build marker and rule jumps once. The common path can run only executable
+  // instructions and jump over skipped CRS groups without scanning each rule.
+  const phaseExecutionPlans = new Map(
+    [1, 2, 3, 4, 5].map((phase) => {
+      const rules = [];
+      const skipTargets = new Map();
+      const addSkipTarget = (name, position, resumeIndex) => {
+        if (!name) return;
+        let targets = skipTargets.get(name);
+        if (!targets) skipTargets.set(name, (targets = []));
+        targets.push({ position, resumeIndex });
+      };
+      for (const item of executable) {
+        if (item.type === "marker") {
+          addSkipTarget(item.name, rules.length, rules.length);
+        } else if (item.actions.phase === phase) {
+          addSkipTarget(item.actions.id, rules.length, rules.length + 1);
+          rules.push(item);
+        }
+      }
+      return [phase, { rules, skipTargets }];
+    }),
+  );
   const literalFastRegexes = [];
   for (const root of executable) {
     let current = root;
@@ -893,6 +916,7 @@ export function compileSecLang(
   return {
     instructions: executable,
     phaseInstructions,
+    phaseExecutionPlans,
     requiredLiteralMatcher,
     unsupported,
     supportedRules: instructions.filter((item) => item.type === "rule" && !item.invalid).length,
@@ -2445,18 +2469,10 @@ export function executeSecLang(
       !context.body
     )
       values({ name: "REQBODY_ERROR" }, request, tx, phase, context);
-    let skipUntil: string | undefined;
+    const phasePlan = program.phaseExecutionPlans.get(phase);
     let skip = 0;
-    for (const rule of program.phaseInstructions.get(phase)) {
-      if (rule.type === "marker") {
-        if (skipUntil === rule.name) skipUntil = undefined;
-        continue;
-      }
-      if (skipUntil) {
-        if (rule.actions.phase === phase && rule.actions.id === skipUntil) skipUntil = undefined;
-        continue;
-      }
-      if (rule.actions.phase !== phase) continue;
+    for (let ruleIndex = 0; ruleIndex < phasePlan.rules.length; ruleIndex++) {
+      const rule = phasePlan.rules[ruleIndex];
       if (skip > 0) {
         skip--;
         continue;
@@ -2532,9 +2548,10 @@ export function executeSecLang(
         });
       }
       current = rule;
+      let skipAfter: string | undefined;
       while (current) {
         controls(current.actions, program, tx, context);
-        if (current.actions.skipAfter) skipUntil = current.actions.skipAfter;
+        if (current.actions.skipAfter) skipAfter = current.actions.skipAfter;
         if (current.actions.skip) skip = current.actions.skip;
         if (
           context.engine !== "DetectionOnly" &&
@@ -2543,6 +2560,19 @@ export function executeSecLang(
           blocked = true;
         if (current.actions.status) status = current.actions.status;
         current = current.next;
+      }
+      if (skipAfter) {
+        const targets = phasePlan.skipTargets.get(skipAfter);
+        let resumeIndex = phasePlan.rules.length;
+        if (targets) {
+          for (const target of targets) {
+            if (target.position > ruleIndex) {
+              resumeIndex = target.resumeIndex;
+              break;
+            }
+          }
+        }
+        ruleIndex = resumeIndex - 1;
       }
       if (blocked && phase !== 5) break;
     }
