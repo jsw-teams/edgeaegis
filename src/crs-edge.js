@@ -12,5 +12,6 @@ export function createEdgeCrsInspector(config) {
     responseTooLarge: config.waf?.crs?.responseTooLarge,
     maxRequestBodyBytes: config.waf?.crs?.maxRequestBodyBytes,
     allowedRequestContentTypes: config.waf?.crs?.allowedRequestContentTypes,
+    bundleVerifiedAtBuild: true,
   });
 }

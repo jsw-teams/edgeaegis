@@ -547,7 +547,7 @@ function compileActionSet(actions) {
     data.runEffects = compileActionEffectRunner(data);
     return data;
 }
-export function compileSecLang(source, { phraseFiles = {}, strict = false, lazyRegex = false, regexBackend, detectors, precompiledStatements, fileName, files, requestBodyLimit = 2 * 1024 * 1024, now = Date.now, } = {}) {
+export function compileSecLang(source, { phraseFiles = {}, strict = false, lazyRegex = false, regexBackend, detectors, precompiledStatements, requiredLiteralMatcherPlan, fileName, files, requestBodyLimit = 2 * 1024 * 1024, now = Date.now, } = {}) {
     if (!Number.isSafeInteger(requestBodyLimit) ||
         requestBodyLimit < 0 ||
         requestBodyLimit > 16_777_216)
@@ -923,7 +923,7 @@ export function compileSecLang(source, { phraseFiles = {}, strict = false, lazyR
             current = current.next;
         }
     }
-    const requiredLiteralMatcher = createRequiredLiteralMatcher(literalFastRegexes);
+    const requiredLiteralMatcher = createRequiredLiteralMatcher(literalFastRegexes, requiredLiteralMatcherPlan);
     return {
         instructions: executable,
         phaseInstructions,

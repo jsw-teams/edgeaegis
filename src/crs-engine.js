@@ -2,6 +2,7 @@ import { compileSecLang, executeSecLang as executeSecLangWithDiagnostics } from 
 import { parseSecLangSyntax } from "../scr/seclang/syntax.js";
 import { createInjectionDetectors } from "../scr/seclang/libinjection.js";
 import { createPCRE2Backend } from "../scr/seclang/pcre2.js";
+import { literalPrefilterBundleDigest, literalPrefilterMatcherPlan } from "../scr/seclang/prefilter-plans.js";
 import { findLastCrsSetupInsertionIndex } from "./crs-ast.js";
 
 const encoder = new TextEncoder();
@@ -170,9 +171,10 @@ export async function createCrsWaf(
     responseTooLarge = "reject",
     maxRequestBodyBytes = 16 * 1024 * 1024,
     allowedRequestContentTypes = [],
+    bundleVerifiedAtBuild = false,
   } = {},
 ) {
-  await validateBundle(bundle);
+  if (!bundleVerifiedAtBuild) await validateBundle(bundle);
   if (!pcre2Module || !injectionModule)
     throw new Error("PCRE2 and libinjection WebAssembly modules are required for CRS mode");
   if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 1024 || maxResponseBytes > 16 * 1024 * 1024)
@@ -229,6 +231,9 @@ export async function createCrsWaf(
     lazyRegex: true,
     files: bundle.files,
     ...(precompiledStatements ? { precompiledStatements } : {}),
+    ...(bundle.integrity?.digest === literalPrefilterBundleDigest
+      ? { requiredLiteralMatcherPlan: literalPrefilterMatcherPlan }
+      : {}),
     requestBodyLimit: maxRequestBodyBytes,
     regexBackend,
     detectors,

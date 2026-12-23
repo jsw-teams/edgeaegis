@@ -21,6 +21,7 @@ export type FastRegexHelpers = {
   ): boolean | undefined;
 };
 export type FastRegex = {
+  planSource?: string;
   usesHelpers?: boolean;
   requiredLiterals?: readonly string[];
   requiredLiteralIds?: readonly number[];
@@ -35,12 +36,16 @@ export function compileFastRegex(
   source: string,
   phraseFiles?: Record<string, string[]>,
 ): FastRegex | undefined {
+  const markSource = (fastRegex: FastRegex | undefined) => {
+    if (fastRegex) fastRegex.planSource = source;
+    return fastRegex;
+  };
   const prefilterSource = normalizePrefilterSource(source);
   const native = compileNativeFastRegex(source, phraseFiles);
   if (native) {
     const literal =
       compileRequiredLiteralPrefilter(prefilterSource) ?? compilePrefixLiteralPrefilter(prefilterSource);
-    if (!literal) return native;
+    if (!literal) return markSource(native);
     const fastRegex: FastRegex = {
       usesHelpers: true,
       requiredLiterals: literal.requiredLiterals ?? [],
@@ -66,9 +71,9 @@ export function compileFastRegex(
         return native.test(value, helpers);
       },
     };
-    return fastRegex;
+    return markSource(fastRegex);
   }
-  return compileRequiredLiteralPrefilter(prefilterSource) ?? compilePrefixLiteralPrefilter(prefilterSource);
+  return markSource(compileRequiredLiteralPrefilter(prefilterSource) ?? compilePrefixLiteralPrefilter(prefilterSource));
 }
 
 function normalizePrefilterSource(source: string): string {

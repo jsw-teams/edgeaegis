@@ -9,7 +9,7 @@ import { isIpInCidr, parseCidr, parseIp } from "../../src/ip-address.js";
 import { bodyProcessor, parseBody, xmlValues } from "./body.js";
 import { asciiLower, formEntries, fromOctets, octets, utf8Bytes } from "./bytes.js";
 import { compileFastRegex, type FastRegex, type FastRegexHelpers } from "./regex-fast.js";
-import { createRequiredLiteralMatcher } from "./literal-search.js";
+import { createRequiredLiteralMatcher, type RequiredLiteralMatcherPlan } from "./literal-search.js";
 import type { InjectionDetectors } from "./libinjection.js";
 import type { SecLangRegex, SecLangRegexBackend } from "./pcre2.js";
 import { createPhraseMatcher } from "./pm.js";
@@ -529,6 +529,8 @@ export interface CompileSecLangOptions extends SecLangSourceOptions {
   detectors?: InjectionDetectors;
   /** Expanded parser AST produced at build time from the same verified source bundle. */
   precompiledStatements?: ReturnType<typeof expandSecLangSources>;
+  /** Build-verified Aho-Corasick table for the exact static CRS bundle. */
+  requiredLiteralMatcherPlan?: RequiredLiteralMatcherPlan;
 }
 export function compileSecLang(
   source,
@@ -539,6 +541,7 @@ export function compileSecLang(
     regexBackend,
     detectors,
     precompiledStatements,
+    requiredLiteralMatcherPlan,
     fileName,
     files,
     requestBodyLimit = 2 * 1024 * 1024,
@@ -922,7 +925,10 @@ export function compileSecLang(
       current = current.next;
     }
   }
-  const requiredLiteralMatcher = createRequiredLiteralMatcher(literalFastRegexes);
+  const requiredLiteralMatcher = createRequiredLiteralMatcher(
+    literalFastRegexes,
+    requiredLiteralMatcherPlan,
+  );
   return {
     instructions: executable,
     phaseInstructions,

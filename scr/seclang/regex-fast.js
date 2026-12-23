@@ -1,12 +1,17 @@
 import { asciiLower } from "./bytes.js";
 import { literalPrefilterPlanVersion, literalPrefilterEntries } from "./prefilter-plans.js";
 export function compileFastRegex(source, phraseFiles) {
+    const markSource = (fastRegex) => {
+        if (fastRegex)
+            fastRegex.planSource = source;
+        return fastRegex;
+    };
     const prefilterSource = normalizePrefilterSource(source);
     const native = compileNativeFastRegex(source, phraseFiles);
     if (native) {
         const literal = compileRequiredLiteralPrefilter(prefilterSource) ?? compilePrefixLiteralPrefilter(prefilterSource);
         if (!literal)
-            return native;
+            return markSource(native);
         const fastRegex = {
             usesHelpers: true,
             requiredLiterals: literal.requiredLiterals ?? [],
@@ -33,9 +38,9 @@ export function compileFastRegex(source, phraseFiles) {
                 return native.test(value, helpers);
             },
         };
-        return fastRegex;
+        return markSource(fastRegex);
     }
-    return compileRequiredLiteralPrefilter(prefilterSource) ?? compilePrefixLiteralPrefilter(prefilterSource);
+    return markSource(compileRequiredLiteralPrefilter(prefilterSource) ?? compilePrefixLiteralPrefilter(prefilterSource));
 }
 function normalizePrefilterSource(source) {
     const scoped = unwrapWholePatternFlags(source);
