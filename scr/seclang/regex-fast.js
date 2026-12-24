@@ -5,10 +5,20 @@ export function compileFastRegex(source, phraseFiles, precomputedPlan) {
             fastRegex.planSource = source;
         return fastRegex;
     };
-    const prefilterSource = normalizePrefilterSource(source);
-    const native = compileNativeFastRegex(source, phraseFiles);
     const binding = precomputedPlan?.bindings.get(source);
     if (binding) {
+        // The exact CRS literal plan rejects almost all regexes on ordinary
+        // traffic. Build the secondary native matcher only when those required
+        // literals are present so each cold isolate avoids compiling all patterns.
+        let native;
+        let nativeReady = false;
+        const nativeTest = (value, helpers) => {
+            if (!nativeReady) {
+                native = compileNativeFastRegex(source, phraseFiles);
+                nativeReady = true;
+            }
+            return native?.test(value, helpers);
+        };
         const fastRegex = {
             usesHelpers: true,
             requiredLiteralIds: binding.ids,
@@ -19,22 +29,24 @@ export function compileFastRegex(source, phraseFiles, precomputedPlan) {
                 if (alternatives === false)
                     return false;
                 if (alternatives === true)
-                    return native?.test(value, helpers);
+                    return nativeTest(value, helpers);
                 const grouped = helpers?.hasRequiredLiteralGroups?.(value, fastRegex.requiredLiteralGroupIds);
                 if (grouped === false)
                     return false;
                 if (grouped === true)
-                    return native?.test(value, helpers);
+                    return nativeTest(value, helpers);
                 const cached = helpers?.hasAnyLiteral?.(value, fastRegex.requiredLiteralIds);
                 if (cached === false)
                     return false;
                 if (cached === true)
-                    return native?.test(value, helpers);
-                return native?.test(value, helpers);
+                    return nativeTest(value, helpers);
+                return nativeTest(value, helpers);
             },
         };
         return markSource(fastRegex);
     }
+    const prefilterSource = normalizePrefilterSource(source);
+    const native = compileNativeFastRegex(source, phraseFiles);
     if (native) {
         const literal = compileRequiredLiteralPrefilter(prefilterSource) ?? compilePrefixLiteralPrefilter(prefilterSource);
         if (!literal)
