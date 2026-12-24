@@ -228,6 +228,10 @@ export async function createCrsWaf(
   if (!bundleVerifiedAtBuild) await validateBundle(bundle);
   if (!pcre2Module || !injectionModule)
     throw new Error("PCRE2 and libinjection WebAssembly modules are required for CRS mode");
+  const [compiledPcre2Module, compiledInjectionModule] = await Promise.all([
+    pcre2Module instanceof WebAssembly.Module ? pcre2Module : WebAssembly.compile(pcre2Module),
+    injectionModule instanceof WebAssembly.Module ? injectionModule : WebAssembly.compile(injectionModule),
+  ]);
   if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 1024 || maxResponseBytes > 16 * 1024 * 1024)
     throw new RangeError("maxResponseBytes must be between 1 KiB and 16 MiB");
   if (responseTooLarge !== "reject" && responseTooLarge !== "truncate")
@@ -279,7 +283,7 @@ export async function createCrsWaf(
   let regexBackend;
   const lazyRegexBackend = {
     compile(pattern, options) {
-      regexBackend ??= createPCRE2BackendSync(pcre2Module);
+      regexBackend ??= createPCRE2BackendSync(compiledPcre2Module);
       return regexBackend.compile(pattern, options);
     },
     reset() {
@@ -289,11 +293,11 @@ export async function createCrsWaf(
   let detectors;
   const lazyDetectors = {
     sqli(value) {
-      detectors ??= createInjectionDetectorsSync(injectionModule);
+      detectors ??= createInjectionDetectorsSync(compiledInjectionModule);
       return detectors.sqli(value);
     },
     xss(value) {
-      detectors ??= createInjectionDetectorsSync(injectionModule);
+      detectors ??= createInjectionDetectorsSync(compiledInjectionModule);
       return detectors.xss(value);
     },
     reset() {

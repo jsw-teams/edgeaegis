@@ -31,6 +31,18 @@ assert.equal(lazyWasmProgram.inspectHeaders({
 }), null, "non-regex phase-1 rules must not instantiate unused WASM backends");
 lazyWasmProgram.dispose();
 
+const byteBackedProgram = await createCrsWaf({
+  version: 1,
+  format: "seclang-source-bundle",
+  source: 'SecRule REQUEST_URI "@contains /safe" "id:1001005,phase:1,pass,nolog"\n',
+  files: {},
+}, { pcre2Module: pcre2Bytes, injectionModule: injectionBytes });
+assert.equal(byteBackedProgram.inspectHeaders({
+  request: new Request("https://example.test/safe"),
+  clientIp: "192.0.2.4",
+}), null, "createCrsWaf must keep accepting raw WASM bytes");
+byteBackedProgram.dispose();
+
 const fullCrs = await createCrsWaf(bundle, modules);
 assert.equal(fullCrs.stats.responseRequiresRequestBody, false,
   "the complete upstream CRS response rules do not require buffered request bodies");
