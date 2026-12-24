@@ -349,16 +349,5 @@ export async function createCrsWaf(
       get executableRules() { return program.supportedRules; },
     },
   };
-  // Run a provider-neutral request through both full inspection directions
-  // once while the inspector is being prepared. This pays one-time JS runtime
-  // compilation before user traffic, without exempting or naming any route.
-  const warmupRequest = new Request("https://edgeaegis.invalid/");
-  inspector.inspect({ request: warmupRequest, clientIp: "192.0.2.7" });
-  await inspector.inspectResponse({
-    request: warmupRequest,
-    response: new Response("EdgeAegis ready", {
-      headers: { "content-type": "text/plain; charset=utf-8" },
-    }),
-  });
   return inspector;
 }

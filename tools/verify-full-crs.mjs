@@ -67,15 +67,8 @@ export async function verifyFullCrs(bundle) {
   const timings = [];
   const attackTimings = [];
   try {
-    // Production precompiles PCRE2 patterns and runs a provider-neutral
-    // request before traffic. Mirror that prepared path before timing.
-    const warmup = executeSecLang(compiled, request("/"));
-    executeSecLang(compiled, {
-      ...request("/"),
-      responseStatus: 200,
-      responseHeaders: { "content-type": "text/plain" },
-      responseBody: "EdgeAegis ready",
-    }, { phases: [3, 4, 5], transaction: warmup.transaction });
+    // Include the first real evaluation in timings. Production does not run
+    // an extra full CRS scan merely to warm the runtime during module startup.
     for (const path of normal) {
       const start = performance.now();
       const result = executeSecLang(compiled, request(path));
