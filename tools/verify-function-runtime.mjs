@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createFunctionRegistry, createLazyFunctionModules } from "../src/function-registry.js";
+import { createFunctionRegistry, createLazyFunctionModules, preloadFunctionModules } from "../src/function-registry.js";
 import { createShield } from "../src/shield.js";
 import { generateTransactionUuid } from "../scr/seclang/index.js";
 
@@ -73,6 +73,24 @@ test("lazy function plugins load only on their route and isolate module failures
   assert.deepEqual(await failedHandler.json(), { error: "upstream_error" });
   assert.deepEqual(await (await shield.handle(new Request("https://unit.example/connect/dquery"))).json(), { service: "dquery" });
   assert.equal(loads, 2, "a successful plugin module is shared by its handlers");
+});
+
+test("plugin module preload never invokes handlers and keeps a broken plugin isolated", async () => {
+  let loads = 0;
+  let calls = 0;
+  const plugin = createLazyFunctionModules(async () => {
+    loads++;
+    return { dquery: async () => { calls++; return Response.json({ ok: true }); } };
+  }, ["dquery"]);
+  assert.equal(await preloadFunctionModules(plugin), true);
+  assert.equal(loads, 1);
+  assert.equal(calls, 0);
+  assert.equal((await plugin.dquery()).status, 200);
+  assert.equal(calls, 1);
+
+  const broken = createLazyFunctionModules(async () => { throw new Error("private load error"); }, ["dquery"]);
+  assert.equal(await preloadFunctionModules(broken), false);
+  assert.equal((await broken.dquery()).status, 503);
 });
 
 test("function execution receives only route-granted bindings and capabilities", async () => {

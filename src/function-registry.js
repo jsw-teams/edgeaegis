@@ -1,5 +1,6 @@
 const FUNCTION_NAME = /^[a-z][A-Za-z0-9._-]{0,63}$/;
 const projectedEnvironments = new WeakMap();
+const lazyFunctionModulePreloaders = new WeakMap();
 
 function pluginUnavailable() {
   return new Response(JSON.stringify({ error: "temporarily_unavailable" }), {
@@ -24,32 +25,34 @@ export function createLazyFunctionModules(load, names) {
 
   let loaded;
   let pending;
+  async function ensureLoaded() {
+    if (loaded) return loaded;
+    if (!pending) {
+      let attempt;
+      attempt = Promise.resolve().then(load).then((candidate) => {
+        if (!candidate || typeof candidate !== "object" || Array.isArray(candidate))
+          throw new TypeError("function plugin loader must return a handler object");
+        const validated = Object.create(null);
+        for (const exportedName of names) {
+          if (!Object.hasOwn(candidate, exportedName) || typeof candidate[exportedName] !== "function")
+            throw new TypeError(`function plugin is missing handler: ${exportedName}`);
+          validated[exportedName] = candidate[exportedName];
+        }
+        loaded = Object.freeze(validated);
+        return loaded;
+      }).catch((error) => {
+        if (pending === attempt) pending = undefined;
+        throw error;
+      });
+      pending = attempt;
+    }
+    return pending;
+  }
   const modules = Object.create(null);
   for (const name of names) {
     modules[name] = async (...args) => {
       try {
-        if (!loaded) {
-          if (!pending) {
-            let attempt;
-            attempt = Promise.resolve().then(load).then((candidate) => {
-              if (!candidate || typeof candidate !== "object" || Array.isArray(candidate))
-                throw new TypeError("function plugin loader must return a handler object");
-              const validated = Object.create(null);
-              for (const exportedName of names) {
-                if (!Object.hasOwn(candidate, exportedName) || typeof candidate[exportedName] !== "function")
-                  throw new TypeError(`function plugin is missing handler: ${exportedName}`);
-                validated[exportedName] = candidate[exportedName];
-              }
-              loaded = Object.freeze(validated);
-              return loaded;
-            }).catch((error) => {
-              if (pending === attempt) pending = undefined;
-              throw error;
-            });
-            pending = attempt;
-          }
-          await pending;
-        }
+        await ensureLoaded();
         const response = await loaded[name](...args);
         if (!response || typeof response.status !== "number" || !response.headers)
           return pluginUnavailable();
@@ -59,7 +62,21 @@ export function createLazyFunctionModules(load, names) {
       }
     };
   }
-  return Object.freeze(modules);
+  const registered = Object.freeze(modules);
+  lazyFunctionModulePreloaders.set(registered, ensureLoaded);
+  return registered;
+}
+
+/** Preload module code without invoking handlers; failures remain plugin-local. */
+export async function preloadFunctionModules(modules) {
+  const preload = lazyFunctionModulePreloaders.get(modules);
+  if (!preload) return true;
+  try {
+    await preload();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

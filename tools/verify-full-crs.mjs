@@ -23,7 +23,7 @@ export async function verifyFullCrs(bundle) {
   }
   const compiled = compileSecLang(bundle.source, {
     strict: true,
-    lazyRegex: true,
+    lazyRegex: false,
     files: bundle.files,
     ...(bundle.ast ? { precompiledStatements: bundle.ast } : {}),
     ...(await loadSecLangBackends()),
@@ -65,7 +65,17 @@ export async function verifyFullCrs(bundle) {
     headers: { host: "example.test", "user-agent": "Mozilla/5.0", accept: "text/html" },
   });
   const timings = [];
+  const attackTimings = [];
   try {
+    // Production precompiles PCRE2 patterns and runs a provider-neutral
+    // request before traffic. Mirror that prepared path before timing.
+    const warmup = executeSecLang(compiled, request("/"));
+    executeSecLang(compiled, {
+      ...request("/"),
+      responseStatus: 200,
+      responseHeaders: { "content-type": "text/plain" },
+      responseBody: "EdgeAegis ready",
+    }, { phases: [3, 4, 5], transaction: warmup.transaction });
     for (const path of normal) {
       const start = performance.now();
       const result = executeSecLang(compiled, request(path));
@@ -84,7 +94,9 @@ export async function verifyFullCrs(bundle) {
       assert.equal(response.blocked, false, `Normal response blocked: ${path}`);
     }
     for (const [name, path] of attacks) {
+      const start = performance.now();
       const result = executeSecLang(compiled, request(path));
+      attackTimings.push(performance.now() - start);
       assert.equal(result.blocked, true, `${name} bypassed full CRS`);
       assert.ok(
         result.matched.includes("949110") || result.matched.includes("949111"),
@@ -418,6 +430,8 @@ export async function verifyFullCrs(bundle) {
     assert.ok(form10KbP95Ms < 20, `10 KiB local form request p95 is ${form10KbP95Ms.toFixed(3)}ms, expected under 20ms`);
     timings.sort((a, b) => a - b);
     const p95 = timings[Math.floor(timings.length * 0.95)];
+    attackTimings.sort((a, b) => a - b);
+    const attackP95 = attackTimings[Math.floor(attackTimings.length * 0.95)];
     assert.ok(p95 < 500, "Full CRS normal-request p95 exceeds the 500ms regression ceiling");
     const multiValueProgram = compileSecLang(
       'SecRule ARGS "@streq repeated" "id:99001001,phase:2,pass,setvar:tx.hits=+1"',
@@ -544,6 +558,7 @@ export async function verifyFullCrs(bundle) {
       attacks: attacks.length,
       responseAttack: 1,
       p95Ms: Number(p95.toFixed(3)),
+      attackP95Ms: Number(attackP95.toFixed(3)),
       form10KbP95Ms: Number(form10KbP95Ms.toFixed(3)),
       regexPrefilters,
       prefilterDifferentials,

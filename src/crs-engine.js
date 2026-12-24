@@ -225,10 +225,10 @@ export async function createCrsWaf(
   ]);
   const program = compileSecLang(source, {
     strict: true,
-    // Keep the complete rule graph, but compile PCRE2 expressions only when
-    // an executing CRS rule reaches them. This bounds isolate startup work
-    // and lets the engine cache each compiled expression for later requests.
-    lazyRegex: true,
+    // Compile the complete static rule set before the inspector is published.
+    // Deferring PCRE2 compilation makes the first business request pay for
+    // hundreds of rule compiles and can exceed edge per-request CPU budgets.
+    lazyRegex: false,
     files: bundle.files,
     ...(precompiledStatements ? { precompiledStatements } : {}),
     ...(bundle.integrity?.digest === literalPrefilterBundleDigest
@@ -247,7 +247,7 @@ export async function createCrsWaf(
   const inspectsResponseHeaders = hasExecutablePhase(3);
   const inspectsResponseBody = hasExecutablePhase(4);
 
-  return {
+  const inspector = {
     inspect({ request, bodyBytes, bodyText, clientIp, inspectBody = true }) {
       if (!(request instanceof Request)) throw new TypeError("CRS inspection requires a Request");
       let headers = request.headers;
@@ -349,4 +349,16 @@ export async function createCrsWaf(
       get executableRules() { return program.supportedRules; },
     },
   };
+  // Run a provider-neutral request through both full inspection directions
+  // once while the inspector is being prepared. This pays one-time JS runtime
+  // compilation before user traffic, without exempting or naming any route.
+  const warmupRequest = new Request("https://edgeaegis.invalid/");
+  inspector.inspect({ request: warmupRequest, clientIp: "192.0.2.7" });
+  await inspector.inspectResponse({
+    request: warmupRequest,
+    response: new Response("EdgeAegis ready", {
+      headers: { "content-type": "text/plain; charset=utf-8" },
+    }),
+  });
+  return inspector;
 }
