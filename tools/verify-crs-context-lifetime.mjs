@@ -17,6 +17,20 @@ const [pcre2Module, injectionModule] = await Promise.all([
 ]);
 const modules = { pcre2Module, injectionModule };
 const bundle = JSON.parse(bundleBytes);
+
+const inertWasm = await WebAssembly.compile(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0));
+const lazyWasmProgram = await createCrsWaf({
+  version: 1,
+  format: "seclang-source-bundle",
+  source: 'SecRule REQUEST_URI "@contains /safe" "id:1001004,phase:1,pass,nolog"\n',
+  files: {},
+}, { pcre2Module: inertWasm, injectionModule: inertWasm });
+assert.equal(lazyWasmProgram.inspectHeaders({
+  request: new Request("https://example.test/safe"),
+  clientIp: "192.0.2.4",
+}), null, "non-regex phase-1 rules must not instantiate unused WASM backends");
+lazyWasmProgram.dispose();
+
 const fullCrs = await createCrsWaf(bundle, modules);
 assert.equal(fullCrs.stats.responseRequiresRequestBody, false,
   "the complete upstream CRS response rules do not require buffered request bodies");
@@ -98,6 +112,7 @@ console.log(JSON.stringify({
   fullCrsAttackBlocked: true,
   requestHeadersCheckedBeforeBody: true,
   phase1LargeRequestBlocked: true,
+  unusedWasmBackendsStayedCold: true,
   customResponseRequestBodyPreserved: !!responseHit,
   customResponseRequestBodyMacroPreserved: requestBodyMacroRule.stats.responseRequiresRequestBody,
 }));

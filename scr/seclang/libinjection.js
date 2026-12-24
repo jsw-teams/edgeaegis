@@ -2,10 +2,16 @@ const SCRATCH_INPUT_SIZE = 4096;
 const LARGE_INPUT_REUSE_LIMIT = 256 * 1024;
 /** Only tokenizer/detector primitives are imported; SecLang execution stays first-party. */
 export async function createInjectionDetectors(module) {
-    const loaded = await WebAssembly.instantiate(module, {});
-    const instance = loaded instanceof WebAssembly.Instance
-        ? loaded
-        : loaded.instance;
+    const compiled = module instanceof WebAssembly.Module
+        ? module
+        : await WebAssembly.compile(module);
+    return createInjectionDetectorsSync(compiled);
+}
+/** Instantiate only when a CRS SQLi/XSS detector operator is actually reached. */
+export function createInjectionDetectorsSync(module) {
+    if (!(module instanceof WebAssembly.Module))
+        throw new TypeError("libinjection requires a compiled WebAssembly.Module");
+    const instance = new WebAssembly.Instance(module, {});
     const api = instance.exports;
     api._initialize?.();
     const encoder = new TextEncoder();

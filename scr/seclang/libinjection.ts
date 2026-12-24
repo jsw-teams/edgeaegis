@@ -11,11 +11,17 @@ const LARGE_INPUT_REUSE_LIMIT = 256 * 1024;
 export async function createInjectionDetectors(
   module: WebAssembly.Module | BufferSource,
 ): Promise<InjectionDetectors> {
-  const loaded = await WebAssembly.instantiate(module as WebAssembly.Module, {});
-  const instance =
-    loaded instanceof WebAssembly.Instance
-      ? loaded
-      : (loaded as WebAssembly.WebAssemblyInstantiatedSource).instance;
+  const compiled = module instanceof WebAssembly.Module
+    ? module
+    : await WebAssembly.compile(module as BufferSource);
+  return createInjectionDetectorsSync(compiled);
+}
+
+/** Instantiate only when a CRS SQLi/XSS detector operator is actually reached. */
+export function createInjectionDetectorsSync(module: WebAssembly.Module): InjectionDetectors {
+  if (!(module instanceof WebAssembly.Module))
+    throw new TypeError("libinjection requires a compiled WebAssembly.Module");
+  const instance = new WebAssembly.Instance(module, {});
   const api = instance.exports as unknown as {
     memory: WebAssembly.Memory;
     malloc(size: number): number;

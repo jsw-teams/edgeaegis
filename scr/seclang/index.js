@@ -25,8 +25,8 @@ function parseIdRange(range) {
     }
     return [Number(range.slice(0, dash)), Number(range.slice(dash + 1))];
 }
-export { createInjectionDetectors } from "./libinjection.js";
-export { createPCRE2Backend, PCRE2Error } from "./pcre2.js";
+export { createInjectionDetectors, createInjectionDetectorsSync } from "./libinjection.js";
+export { createPCRE2Backend, createPCRE2BackendSync, PCRE2Error } from "./pcre2.js";
 export { compactSecLangFiles } from "./sources.js";
 export function generateTransactionUuid(webCrypto = globalThis.crypto) {
     if (typeof webCrypto?.getRandomValues !== "function")
@@ -263,7 +263,10 @@ function compilerError(message, statement) {
         rule: statement.args?.[2]?.match(/id:(\d+)/)?.[1],
     };
 }
-function compileSelector(text, regexBackend, requiredLiteralMatcherPlan) {
+function compileSelector(text, regexBackend, requiredLiteralMatcherPlan, cache) {
+    const cached = cache?.get(text);
+    if (cached)
+        return cached;
     const selectors = [];
     const parts = [];
     let begin = 0;
@@ -322,9 +325,14 @@ function compileSelector(text, regexBackend, requiredLiteralMatcherPlan) {
     }
     if (!selectors.length || selectors.every((x) => x.negative))
         throw new Error("No positive variable selector");
+    cache?.set(text, selectors);
     return selectors;
 }
-function compileOperator(text, phraseFiles, regexBackend, detectors, fileName, requiredLiteralMatcherPlan) {
+function compileOperator(text, phraseFiles, regexBackend, detectors, fileName, requiredLiteralMatcherPlan, cache) {
+    const cacheKey = `${fileName ?? "main.conf"}\0${text}`;
+    const cached = cache?.get(cacheKey);
+    if (cached)
+        return cached;
     const negated = text.startsWith("!");
     const raw = negated ? text.slice(1) : text;
     const m = /^@([A-Za-z][A-Za-z0-9]*)(?:\s+([\s\S]*))?$/.exec(raw);
@@ -392,7 +400,7 @@ function compileOperator(text, phraseFiles, regexBackend, detectors, fileName, r
             : [parseIp(value), parseIp(value).kind() === "ipv4" ? 32 : 128]);
     const loweredPhrases = phrases?.map((phrase) => asciiLower(utf8Bytes(phrase)));
     const phraseMatcher = op === "pm" || op === "pmfromfile" ? createPhraseMatcher(loweredPhrases ?? []) : undefined;
-    return {
+    const condition = {
         op,
         operand: utf8Bytes(operand),
         negated,
@@ -407,6 +415,8 @@ function compileOperator(text, phraseFiles, regexBackend, detectors, fileName, r
         networks,
         dynamicRegexBackend: regexBackend?.untracked ?? regexBackend,
     };
+    cache?.set(cacheKey, condition);
+    return condition;
 }
 function compileActionSet(actions) {
     const data = {
@@ -562,7 +572,20 @@ function compileActionSet(actions) {
     if (data.transformations.length > 24)
         throw new Error("Too many transforms");
     data.transformationKey = data.transformations.join("\0");
-    data.runEffects = compileActionEffectRunner(data);
+    Object.defineProperty(data, "runEffects", {
+        configurable: true,
+        enumerable: true,
+        get() {
+            const runEffects = compileActionEffectRunner(data);
+            Object.defineProperty(data, "runEffects", {
+                configurable: true,
+                enumerable: true,
+                writable: true,
+                value: runEffects,
+            });
+            return runEffects;
+        },
+    });
     return data;
 }
 export function compileSecLang(source, { phraseFiles = {}, strict = false, lazyRegex = false, regexBackend, detectors, precompiledStatements, requiredLiteralMatcherPlan, releaseLiteralPlans = false, fileName, files, requestBodyLimit = 2 * 1024 * 1024, now = Date.now, } = {}) {
@@ -655,6 +678,8 @@ export function compileSecLang(source, { phraseFiles = {}, strict = false, lazyR
     const defaults = new Map();
     const defaultDecisions = new Map();
     const targetUpdates = [];
+    const selectorCache = new Map();
+    const operatorCache = new Map();
     const components = [];
     let unicodeMap = defaultUnicodeMap;
     const settings = {
@@ -749,7 +774,7 @@ export function compileSecLang(source, { phraseFiles = {}, strict = false, lazyR
                 if (stmt.args.length !== 2 || !/^\d+$/.test(stmt.args[0]))
                     throw new Error("Malformed SecRuleUpdateTargetById");
                 // Exclusion-only target lists are valid updates, unlike standalone rule selectors.
-                const targets = compileSelector(`TX|${stmt.args[1]}`, regexBackend, requiredLiteralMatcherPlan).slice(1);
+                const targets = compileSelector(`TX|${stmt.args[1]}`, regexBackend, requiredLiteralMatcherPlan, selectorCache).slice(1);
                 targetUpdates.push({ id: stmt.args[0], targets, statement: stmt });
             }
             catch (error) {
@@ -770,10 +795,10 @@ export function compileSecLang(source, { phraseFiles = {}, strict = false, lazyR
         try {
             const isAction = stmt.directive === "SecAction";
             const [selectorsText, operatorText, actionText = ""] = stmt.args;
-            const selectors = isAction ? [] : compileSelector(selectorsText, regexBackend, requiredLiteralMatcherPlan);
+            const selectors = isAction ? [] : compileSelector(selectorsText, regexBackend, requiredLiteralMatcherPlan, selectorCache);
             const operator = isAction
                 ? undefined
-                : compileOperator(operatorText, phraseFiles, regexBackend, detectors, stmt.file, requiredLiteralMatcherPlan);
+                : compileOperator(operatorText, phraseFiles, regexBackend, detectors, stmt.file, requiredLiteralMatcherPlan, operatorCache);
             const explicit = parseActions(isAction ? selectorsText : actionText);
             if (isAction &&
                 (explicit.some(({ name }) => name === "chain" || name === "capture") ||
@@ -807,7 +832,7 @@ export function compileSecLang(source, { phraseFiles = {}, strict = false, lazyR
                 if (control.option.startsWith("ruleremovetarget")) {
                     const [filter, target] = control.value.split(";");
                     control.filter = filter;
-                    control.selectors = compileSelector(`TX|!${target.replace(/^!/, "")}`, regexBackend, requiredLiteralMatcherPlan).slice(1);
+                    control.selectors = compileSelector(`TX|!${target.replace(/^!/, "")}`, regexBackend, requiredLiteralMatcherPlan, selectorCache).slice(1);
                 }
             }
             if (actions.decision === "block") {
@@ -853,7 +878,7 @@ export function compileSecLang(source, { phraseFiles = {}, strict = false, lazyR
         if (!rule)
             unsupported.push(compilerError(`Target update references missing rule ${update.id}`, update.statement));
         else
-            rule.selectors.push(...update.targets);
+            rule.selectors = [...rule.selectors, ...update.targets];
     }
     // Do not silently execute a truncated/incomplete chain.
     for (const item of instructions.filter((i) => i.type === "rule")) {
@@ -877,8 +902,6 @@ export function compileSecLang(source, { phraseFiles = {}, strict = false, lazyR
     for (const root of executable) {
         let current = root;
         while (current?.type === "rule") {
-            if (!current.unconditional)
-                current.evaluateValue = createMatchValueEvaluator(current);
             if (current.selectors?.length) {
                 const signature = selectorSignature(current.selectors);
                 selectorShapeCounts.set(signature, (selectorShapeCounts.get(signature) ?? 0) + 1);
@@ -929,6 +952,7 @@ export function compileSecLang(source, { phraseFiles = {}, strict = false, lazyR
         }
         return [phase, { rules, skipTargets }];
     }));
+    let requiredLiteralMatcher;
     const literalFastRegexes = [];
     for (const root of executable) {
         let current = root;
@@ -944,7 +968,7 @@ export function compileSecLang(source, { phraseFiles = {}, strict = false, lazyR
             current = current.next;
         }
     }
-    const requiredLiteralMatcher = createRequiredLiteralMatcher(literalFastRegexes, requiredLiteralMatcherPlan);
+    requiredLiteralMatcher = createRequiredLiteralMatcher(literalFastRegexes, requiredLiteralMatcherPlan);
     if (releaseLiteralPlans && requiredLiteralMatcher)
         for (const fastRegex of literalFastRegexes)
             fastRegex.releaseLiteralPlan?.();
@@ -2071,7 +2095,7 @@ function match(step, request, tx, phase, context, transformCache) {
     const transforms = step.actions.transformations;
     const hasTransforms = transforms.length > 0;
     const isMulti = Boolean(step.actions.multiMatch);
-    const evaluate = step.evaluateValue;
+    const evaluate = (step.evaluateValue ??= createMatchValueEvaluator(step));
     const transformedValues = !isMulti && hasTransforms && source.length >= 8 ? new Map() : undefined;
     const transformValue = (raw) => {
         if (!transformedValues)

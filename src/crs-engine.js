@@ -1,7 +1,7 @@
 import { compileSecLang, executeSecLang as executeSecLangWithDiagnostics } from "../scr/seclang/index.js";
 import { parseSecLangSyntax } from "../scr/seclang/syntax.js";
-import { createInjectionDetectors } from "../scr/seclang/libinjection.js";
-import { createPCRE2Backend } from "../scr/seclang/pcre2.js";
+import { createInjectionDetectorsSync } from "../scr/seclang/libinjection.js";
+import { createPCRE2BackendSync } from "../scr/seclang/pcre2.js";
 import { literalPrefilterBundleDigest, literalPrefilterMatcherPlan } from "../scr/seclang/prefilter-plans.js";
 import { findLastCrsSetupInsertionIndex } from "./crs-ast.js";
 
@@ -239,6 +239,12 @@ export async function createCrsWaf(
         !/^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/i.test(type)))
     throw new TypeError("allowedRequestContentTypes must contain up to 32 valid MIME types");
 
+  // The matcher tables are large. Keep them out of static-route module loading,
+  // then load the verified plan only when the CRS inspector is actually built.
+  const requiredLiteralMatcherPlan = bundle.integrity?.digest === literalPrefilterBundleDigest
+    ? literalPrefilterMatcherPlan
+    : undefined;
+
   let source = bundle.source;
   let precompiledStatements = bundle.ast;
   if (allowedRequestContentTypes.length) {
@@ -270,10 +276,30 @@ export async function createCrsWaf(
     }
   }
 
-  const [regexBackend, detectors] = await Promise.all([
-    createPCRE2Backend(pcre2Module),
-    createInjectionDetectors(injectionModule),
-  ]);
+  let regexBackend;
+  const lazyRegexBackend = {
+    compile(pattern, options) {
+      regexBackend ??= createPCRE2BackendSync(pcre2Module);
+      return regexBackend.compile(pattern, options);
+    },
+    reset() {
+      regexBackend?.reset?.();
+    },
+  };
+  let detectors;
+  const lazyDetectors = {
+    sqli(value) {
+      detectors ??= createInjectionDetectorsSync(injectionModule);
+      return detectors.sqli(value);
+    },
+    xss(value) {
+      detectors ??= createInjectionDetectorsSync(injectionModule);
+      return detectors.xss(value);
+    },
+    reset() {
+      detectors?.reset?.();
+    },
+  };
   const program = compileSecLang(source, {
     strict: true,
     // Keep the full rule graph compiled, but defer each PCRE2 pattern until its
@@ -283,16 +309,12 @@ export async function createCrsWaf(
     lazyRegex: true,
     files: bundle.files,
     ...(precompiledStatements ? { precompiledStatements } : {}),
-    ...(bundle.integrity?.digest === literalPrefilterBundleDigest
-      ? { requiredLiteralMatcherPlan: literalPrefilterMatcherPlan }
-      : {}),
-    releaseLiteralPlans: true,
+    ...(requiredLiteralMatcherPlan ? { requiredLiteralMatcherPlan } : {}),
     requestBodyLimit: maxRequestBodyBytes,
-    regexBackend,
-    detectors,
+    regexBackend: lazyRegexBackend,
+    detectors: lazyDetectors,
   });
-  if (bundle.integrity?.digest === literalPrefilterBundleDigest)
-    literalPrefilterMatcherPlan.bindings.clear();
+  if (requiredLiteralMatcherPlan) literalPrefilterMatcherPlan.bindings.clear();
   const contexts = new WeakMap();
   // The compiled phase index is already built during SecLang compilation.
   // Check the relevant phase buckets directly rather than scanning every rule.
@@ -319,7 +341,9 @@ export async function createCrsWaf(
         protocol: "HTTP/1.1",
         remoteAddr: clientIp,
       };
-      const result = executeSecLang(program, input, { phases: [1], requestBodyAccess: inspectBody });
+      const result = executeSecLang(program, input, {
+        phases: [1], requestBodyAccess: inspectBody, captureDiagnostics: false,
+      });
       if (!result.blocked) contexts.set(request, { input, transaction: result.transaction, requestPhase: 1 });
       return ruleHit(result, "request");
     },
@@ -349,6 +373,7 @@ export async function createCrsWaf(
           ? { phases: [2], transaction: prior.transaction }
           : {}),
         requestBodyAccess: inspectBody,
+        captureDiagnostics: false,
       });
       if (!result.blocked) {
         const hasBufferedRequestBody = (input.bodyBytes?.byteLength ?? 0) > 0 || input.bodyText.length > 0;
@@ -372,26 +397,35 @@ export async function createCrsWaf(
         const result = executeSecLang(program, input, {
           phases: [3],
           transaction: context.transaction,
+          captureDiagnostics: false,
         });
         if (result.blocked) {
-          executeSecLang(program, input, { phases: [5], transaction: context.transaction });
+          executeSecLang(program, input, {
+            phases: [5], transaction: context.transaction, captureDiagnostics: false,
+          });
           return ruleHit(result, "response");
         }
       }
 
       if (response.status === 101) {
-        executeSecLang(program, input, { phases: [5], transaction: context.transaction });
+        executeSecLang(program, input, {
+          phases: [5], transaction: context.transaction, captureDiagnostics: false,
+        });
         return null;
       }
 
       if (!inspectsResponseBody) {
-        executeSecLang(program, input, { phases: [5], transaction: context.transaction });
+        executeSecLang(program, input, {
+          phases: [5], transaction: context.transaction, captureDiagnostics: false,
+        });
         return null;
       }
 
       // Media and binary responses pass through without teeing or buffering.
       if (isBinaryResponse(response)) {
-        executeSecLang(program, input, { phases: [5], transaction: context.transaction });
+        executeSecLang(program, input, {
+          phases: [5], transaction: context.transaction, captureDiagnostics: false,
+        });
         return null;
       }
 
@@ -418,6 +452,7 @@ export async function createCrsWaf(
           const result = executeSecLang(program, { ...input, responseBodyBytes: buffered.bytes }, {
             phases: [4, 5],
             transaction: context.transaction,
+          captureDiagnostics: false,
           });
           return ruleHit(result, "response");
         } finally {

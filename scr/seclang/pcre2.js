@@ -13,7 +13,16 @@ const MATCH_INPUT_CACHE_MAX_ENTRIES = 16;
 const MATCH_INPUT_CACHE_MAX_BYTES = 4 * 1024 * 1024;
 const MATCH_INPUT_REUSE_LIMIT = 256 * 1024;
 /** Pass a statically imported WebAssembly.Module in Workers; bytes also work in Node.js. */
-export async function createPCRE2Backend(module, { matchLimit = 100_000, depthLimit = 1_000, memoryLimit = 64 * 1024 * 1024 } = {}) {
+export async function createPCRE2Backend(module, options = {}) {
+    const compiled = module instanceof WebAssembly.Module
+        ? module
+        : await WebAssembly.compile(module);
+    return createPCRE2BackendSync(compiled, options);
+}
+/** Instantiate a compiled module only after a CRS regex survives its prefilter. */
+export function createPCRE2BackendSync(module, { matchLimit = 100_000, depthLimit = 1_000, memoryLimit = 64 * 1024 * 1024 } = {}) {
+    if (!(module instanceof WebAssembly.Module))
+        throw new TypeError("PCRE2 requires a compiled WebAssembly.Module");
     if (![matchLimit, depthLimit, memoryLimit].every((n) => Number.isSafeInteger(n) && n > 0))
         throw new Error("Invalid PCRE2 resource limits");
     let exports;
@@ -36,10 +45,7 @@ export async function createPCRE2Backend(module, { matchLimit = 100_000, depthLi
             emscripten_notify_memory_growth() { },
         },
     };
-    const loaded = await WebAssembly.instantiate(module, imports);
-    const instance = loaded instanceof WebAssembly.Instance
-        ? loaded
-        : loaded.instance;
+    const instance = new WebAssembly.Instance(module, imports);
     exports = instance.exports;
     if (exports.memory.buffer.byteLength > memoryLimit)
         throw new Error("PCRE2 memory limit too small");

@@ -363,8 +363,8 @@ export function createShield(config = {}, runtime = {}) {
     }
 
     const reader = request.body.getReader();
-    let chunks = declaredLength === undefined ? [] : undefined;
     let direct = undefined;
+    let capacity = 0;
     let total = 0;
     let reservation = 0;
     let releaseLarge = undefined;
@@ -383,12 +383,41 @@ export function createShield(config = {}, runtime = {}) {
           releaseLarge = await acquireLargeBodyBuffer(request.signal);
           if (!releaseLarge) return { error: "request_aborted" };
           direct = new Uint8Array(declaredLength);
+          capacity = declaredLength;
         } else {
           if (declaredLength && !await reserveBuffer(declaredLength, request.signal))
             return { error: "request_aborted" };
           reservation = declaredLength;
           direct = new Uint8Array(declaredLength);
+          capacity = declaredLength;
         }
+      }
+
+      async function ensureCapacity(required) {
+        if (direct && direct.byteLength >= required) return true;
+        const nextCapacity = Math.min(maxBytes, Math.max(required, capacity ? capacity * 2 : Math.min(4096, maxBytes)));
+        if (nextCapacity < required) return false;
+        if (!releaseLarge &&
+            (nextCapacity > limits.maxBufferedBodyBytes || reservation + nextCapacity > limits.maxBufferedBodyBytes)) {
+          releaseLarge = await acquireLargeBodyBuffer(request.signal);
+          if (!releaseLarge) return null;
+          if (reservation) {
+            releaseBuffer(reservation);
+            reservation = 0;
+          }
+        } else if (!releaseLarge && nextCapacity) {
+          if (!await reserveBuffer(nextCapacity, request.signal)) return null;
+          reservation += nextCapacity;
+        }
+        const grown = new Uint8Array(nextCapacity);
+        if (direct && total) grown.set(direct.subarray(0, total));
+        if (!releaseLarge && direct && capacity) {
+          releaseBuffer(capacity);
+          reservation -= capacity;
+        }
+        direct = grown;
+        capacity = nextCapacity;
+        return true;
       }
 
       while (true) {
@@ -399,69 +428,19 @@ export function createShield(config = {}, runtime = {}) {
           return { error: "payload_too_large" };
         }
 
-        if (direct && total + value.byteLength <= direct.byteLength) {
-          direct.set(value, total);
-        } else {
-          if (direct) {
-            releaseLarge = releaseLarge || await acquireLargeBodyBuffer(request.signal);
-            if (!releaseLarge) return { error: "request_aborted" };
-            chunks = total ? [direct.subarray(0, total)] : [];
-            if (reservation) {
-              releaseBuffer(reservation);
-              reservation = 0;
-            }
-            direct = undefined;
-          }
-          if (!releaseLarge && total + value.byteLength > limits.maxBufferedBodyBytes) {
-            releaseLarge = await acquireLargeBodyBuffer(request.signal);
-            if (!releaseLarge) return { error: "request_aborted" };
-            if (reservation) {
-              releaseBuffer(reservation);
-              reservation = 0;
-            }
-          }
-          if (!releaseLarge && value.byteLength) {
-            if (!await reserveBuffer(value.byteLength, request.signal))
-              return { error: "request_aborted" };
-            reservation += value.byteLength;
-          }
-          chunks.push(value);
+        const capacityResult = await ensureCapacity(total + value.byteLength);
+        if (capacityResult === null) return { error: "request_aborted" };
+        if (!capacityResult) {
+          cancelBody(reader);
+          return { error: "payload_too_large" };
         }
+        direct.set(value, total);
         total += value.byteLength;
       }
 
-      if (direct) {
-        const bytes = direct.subarray(0, total);
-        retained = true;
-        return { bytes, release };
-      }
-
-      // Unknown-length streams need a contiguous view for the complete CRS body
-      // parsers. If the second copy will not fit in the shared budget, switch to
-      // the serialized large-body slot instead of rejecting a valid upload.
-      if (!releaseLarge && total && !tryReserveBuffer(total)) {
-        releaseLarge = await acquireLargeBodyBuffer(request.signal);
-        if (!releaseLarge) return { error: "request_aborted" };
-        if (reservation) {
-          releaseBuffer(reservation);
-          reservation = 0;
-        }
-      } else if (!releaseLarge && total) {
-        reservation += total;
-      }
-
-      const merged = new Uint8Array(total);
-      let offset = 0;
-      for (const chunk of chunks) {
-        merged.set(chunk, offset);
-        offset += chunk.byteLength;
-      }
-      if (!releaseLarge && total) {
-        releaseBuffer(total);
-        reservation -= total;
-      }
+      const bytes = direct ? direct.subarray(0, total) : new Uint8Array(0);
       retained = true;
-      return { bytes: merged, release };
+      return { bytes, release };
     } finally {
       reader.releaseLock();
       if (!retained) release();
