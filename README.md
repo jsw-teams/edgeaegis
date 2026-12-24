@@ -57,7 +57,7 @@ npm test
 git push origin HEAD:main
 ```
 
-The `main` push runs the release workflow, verifies supported Node versions, and publishes the new package to npm. App repositories then update the shared package version, run their existing checks, and push `main` through their GitHub deployment connection. The runtime, CRS bundle, L1/L2 protocol, and policy configuration stay shared across Cloudflare, ESA, EdgeOne, Vercel, Netlify, and Node deployments. A host entry only supplies trusted request metadata and the host's fetch context.
+The `main` push runs the release workflow, verifies supported Node versions, and publishes the new package to npm. App repositories then update the shared package version, run their existing checks, and push `main` through their GitHub deployment connection. The runtime, CRS bundle, L0/L1/L2 modules, and policy configuration stay shared across Cloudflare, ESA, EdgeOne, Vercel, Netlify, and Node deployments. A host entry only supplies trusted request metadata and the host's fetch context.
 
 For the one-time host connection and trusted client-IP source, see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 

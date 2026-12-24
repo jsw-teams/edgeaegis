@@ -58,7 +58,7 @@ npm test
 git push origin HEAD:main
 ```
 
-推送 `main` 后，发布工作流会验证受支持的 Node 版本，并将新版本发布到 npm。应用仓库随后更新共享包版本、运行自身检查，再通过仓库已连接的 GitHub 部署工作流推送 `main`。Cloudflare、ESA、EdgeOne、Vercel、Netlify 和 Node 部署共享同一运行时、CRS 规则包、L1/L2 协议及策略配置；宿主入口只提供可信请求元数据与运行上下文。
+推送 `main` 后，发布工作流会验证受支持的 Node 版本，并将新版本发布到 npm。应用仓库随后更新共享包版本、运行自身检查，再通过仓库已连接的 GitHub 部署工作流推送 `main`。Cloudflare、ESA、EdgeOne、Vercel、Netlify 和 Node 部署共享同一运行时、CRS 规则包、L0/L1/L2 模块及策略配置；宿主入口只提供可信请求元数据与运行上下文。
 
 首次连接托管平台及可信客户端 IP 来源见[部署文档](docs/DEPLOYMENT.md)。
 

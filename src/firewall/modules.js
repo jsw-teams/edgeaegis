@@ -14,7 +14,9 @@ import { createModuleRegistry } from "./module-registry.js";
 
 function unavailableRateLimiter() {
   return Object.freeze({
-    check() { return { allowed: false, reason: "rate_limit_module_unavailable", retryAfter: 1 }; },
+    // A missing optional limiter must not take an otherwise healthy route down.
+    // The complete request/response WAF remains mandatory and still runs.
+    check() { return { allowed: true, reason: "rate_limit_module_unavailable" }; },
     recordAttack() {},
     get trackedCount() { return 0; },
     get bannedCount() { return 0; },
@@ -22,7 +24,8 @@ function unavailableRateLimiter() {
 }
 
 function unavailableIpGroups() {
-  return Object.freeze({ match() { return { action: "block", id: "ip-groups-unavailable" }; } });
+  // An absent L1 list means there are no additional IP decisions to apply.
+  return Object.freeze({ match() { return undefined; } });
 }
 
 function unavailableAdaptiveRisk() {
@@ -103,12 +106,12 @@ export function createFirewallModules(config = {}, options = {}) {
   const hasFullCrs = config.waf?.engine === "crs" && typeof options.wafInspector?.inspect === "function";
   const definitions = {
     l0: {
-      critical: true,
+      critical: false,
       load: () => options.rateLimiter || new RateLimiter(config.rateLimit || {}),
       fallback: unavailableRateLimiter,
     },
     l1: {
-      critical: true,
+      critical: false,
       load: () => options.ipGroups || compileIpGroups(config.ipGroups || []),
       fallback: unavailableIpGroups,
     },
