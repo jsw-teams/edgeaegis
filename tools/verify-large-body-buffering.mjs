@@ -7,13 +7,16 @@ const CHUNK_BYTES = 256 * 1024;
 const marker = new TextEncoder().encode("CRS-CROSSES-CHUNK-BOUNDARY");
 const markerOffset = CHUNK_BYTES - 7;
 let inspectCount = 0;
+let headerInspectCount = 0;
 let functionActive = 0;
 let maxFunctionActive = 0;
+let earlyBlockedBodyPulls = 0;
 
-function makeBody({ contentLength }) {
+function makeBody({ contentLength, onPull = () => {} }) {
   let offset = 0;
   return new ReadableStream({
     pull(controller) {
+      onPull();
       if (offset >= BODY_BYTES) {
         controller.close();
         return;
@@ -30,10 +33,17 @@ function makeBody({ contentLength }) {
       offset += length;
       controller.enqueue(bytes);
     },
-  });
+  }, { highWaterMark: 0 });
 }
 
 const wafInspector = {
+  inspectHeaders({ request }) {
+    headerInspectCount++;
+    if (new URL(request.url).searchParams.has("header-attack")) {
+      return { rule: { id: "seclang-1001003" }, target: "request", status: 403 };
+    }
+    return null;
+  },
   inspect({ bodyBytes, inspectBody }) {
     inspectCount++;
     assert.equal(inspectBody, true, "registered function bodies must reach CRS inspection");
@@ -77,13 +87,13 @@ const shield = createShield(config, {
   },
 });
 
-function request(withContentLength) {
+function request(withContentLength, { headerAttack = false, onPull } = {}) {
   const headers = { "content-type": "application/octet-stream" };
   if (withContentLength) headers["content-length"] = String(BODY_BYTES);
-  return new Request("https://edge.test/upload", {
+  return new Request(`https://edge.test/upload${headerAttack ? "?header-attack=1" : ""}`, {
     method: "POST",
     headers,
-    body: makeBody({ contentLength: withContentLength }),
+    body: makeBody({ contentLength: withContentLength, onPull }),
     duplex: "half",
   });
 }
@@ -100,4 +110,12 @@ assert.equal(inspectCount, 2);
 assert.equal(maxFunctionActive, 1, "oversized bodies must use the serialized memory slot");
 assert.equal(shield.getStats().largeBodyBufferActive, false);
 assert.equal(shield.getStats().largeBodyBufferWaiters, 0);
-console.log("Verified complete inspection, cross-chunk bytes, replay, and serialized large-body buffering.");
+const earlyBlocked = await shield.handle(request(true, {
+  headerAttack: true,
+  onPull: () => earlyBlockedBodyPulls++,
+}));
+assert.equal(earlyBlocked.status, 403);
+assert.equal(earlyBlockedBodyPulls, 0,
+  "a phase-1 CRS block should return before reading a large request stream");
+assert.equal(headerInspectCount, 3);
+console.log("Verified pre-body CRS phase, complete inspection, cross-chunk bytes, replay, and large-body buffering.");

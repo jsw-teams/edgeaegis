@@ -708,7 +708,16 @@ export function createShield(config = {}, runtime = {}) {
         let bodyText = "";
         const hasBody = request.method !== "GET" && request.method !== "HEAD";
         const inspectRequestBody = hasBody && waf.inspectBody;
-        if (inspectRequestBody) {
+        // Run CRS request-header/URI rules before consuming an upload stream.
+        // A confirmed phase-1 block can terminate a malicious large upload
+        // without allocating its body; phase 2 still runs on the complete body
+        // for every request that passes this gate.
+        let hit = wafInspector?.inspectHeaders?.({
+          request,
+          clientIp,
+          inspectBody: waf.inspectBody,
+        }) ?? null;
+        if (!hit && inspectRequestBody) {
           const lightInspectionLimit = wafInspector ? routeMaxBodyBytes : Math.min(routeMaxBodyBytes, waf.maxInspectBodyBytes);
           const declaredLength = Number(request.headers.get("content-length"));
           if (!wafInspector && Number.isFinite(declaredLength) && declaredLength > lightInspectionLimit) {
@@ -784,7 +793,7 @@ export function createShield(config = {}, runtime = {}) {
                 ? Array.from(request.headers, ([name, value]) => name + ": " + value).join("\n")
                 : undefined
             };
-        let hit = wafInspector ? wafInspector.inspect(inspection) : waf.inspect(inspection);
+        if (!hit) hit = wafInspector ? wafInspector.inspect(inspection) : waf.inspect(inspection);
         const confirmedInbound = Boolean(wafInspector && hit && !rateLimitExempt && waf.mode === "block" &&
           (hit.status ?? 403) === 403 && NATIVE_RULE_ID.test(hit.rule.id));
         if (!hit && wafInspector && hasCrsCustomRules) {

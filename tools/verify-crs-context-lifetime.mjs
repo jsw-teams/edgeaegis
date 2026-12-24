@@ -27,6 +27,8 @@ const benign = new Request("https://example.test/upload", {
   headers: { "content-type": "application/json" },
   body: benignBody,
 });
+assert.equal(fullCrs.inspectHeaders({ request: benign, clientIp: "192.0.2.4" }), null,
+  "phase 1 should finish before the request body is available");
 assert.equal(fullCrs.inspect({
   request: benign,
   bodyText: benignBody,
@@ -36,8 +38,22 @@ assert.equal(fullCrs.inspect({
 }), null);
 assert.equal(await fullCrs.inspectResponse({ request: benign, response: new Response("ok") }), null);
 const attack = new Request("https://example.test/?q=%3Cscript%3Ealert(1)%3C/script%3E");
-assert.ok(fullCrs.inspect({ request: attack, clientIp: "192.0.2.4", inspectBody: false }), "complete CRS must still block XSS");
+const phase1Attack = fullCrs.inspectHeaders({ request: attack, clientIp: "192.0.2.4", inspectBody: false });
+assert.ok(phase1Attack || fullCrs.inspect({ request: attack, clientIp: "192.0.2.4", inspectBody: false }),
+  "split phase 1 and phase 2 execution must still block XSS");
 fullCrs.dispose();
+
+const phase1Bundle = {
+  version: 1,
+  format: "seclang-source-bundle",
+  source: 'SecRule REQUEST_URI "@contains /reject-before-body" "id:1001003,phase:1,deny,status:403"\n',
+  files: {},
+};
+const phase1Rule = await createCrsWaf(phase1Bundle, modules);
+const earlyUpload = new Request("https://example.test/reject-before-body", { method: "POST" });
+assert.equal(phase1Rule.inspectHeaders({ request: earlyUpload, clientIp: "192.0.2.4" })?.rule?.id,
+  "seclang-1001003", "a phase-1 block must be available before body buffering");
+phase1Rule.dispose();
 
 const requestBodyBundle = {
   version: 1,
@@ -54,6 +70,7 @@ const upload = new Request("https://example.test/upload", {
   headers: { "content-type": "application/json" },
   body: uploadBody,
 });
+assert.equal(requestBodyRule.inspectHeaders({ request: upload, clientIp: "192.0.2.4" }), null);
 assert.equal(requestBodyRule.inspect({
   request: upload,
   bodyText: uploadBody,
@@ -79,6 +96,8 @@ requestBodyMacroRule.dispose();
 console.log(JSON.stringify({
   fullCrsRequestBodyReleased: !fullCrs.stats.responseRequiresRequestBody,
   fullCrsAttackBlocked: true,
+  requestHeadersCheckedBeforeBody: true,
+  phase1LargeRequestBlocked: true,
   customResponseRequestBodyPreserved: !!responseHit,
   customResponseRequestBodyMacroPreserved: requestBodyMacroRule.stats.responseRequiresRequestBody,
 }));

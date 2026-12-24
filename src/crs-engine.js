@@ -304,7 +304,7 @@ export async function createCrsWaf(
   const responseRequiresRequestBody = phaseNeedsRequestBody(program, bundle);
 
   const inspector = {
-    inspect({ request, bodyBytes, bodyText, clientIp, inspectBody = true }) {
+    inspectHeaders({ request, clientIp, inspectBody = true }) {
       if (!(request instanceof Request)) throw new TypeError("CRS inspection requires a Request");
       let headers = request.headers;
       if (!headers.has("host")) {
@@ -315,12 +315,41 @@ export async function createCrsWaf(
         url: request.url,
         method: request.method,
         headers,
-        bodyText: bodyText ?? "",
-        ...(bodyBytes ? { bodyBytes } : {}),
+        bodyText: "",
         protocol: "HTTP/1.1",
         remoteAddr: clientIp,
       };
-      const result = executeSecLang(program, input, { requestBodyAccess: inspectBody });
+      const result = executeSecLang(program, input, { phases: [1], requestBodyAccess: inspectBody });
+      if (!result.blocked) contexts.set(request, { input, transaction: result.transaction, requestPhase: 1 });
+      return ruleHit(result, "request");
+    },
+    inspect({ request, bodyBytes, bodyText, clientIp, inspectBody = true }) {
+      if (!(request instanceof Request)) throw new TypeError("CRS inspection requires a Request");
+      const prior = contexts.get(request);
+      const input = prior?.input ?? (() => {
+        let headers = request.headers;
+        if (!headers.has("host")) {
+          headers = new Headers(headers);
+          headers.set("host", new URL(request.url).host);
+        }
+        return {
+          url: request.url,
+          method: request.method,
+          headers,
+          bodyText: "",
+          protocol: "HTTP/1.1",
+          remoteAddr: clientIp,
+        };
+      })();
+      if (bodyText !== undefined) input.bodyText = bodyText;
+      if (bodyBytes !== undefined) input.bodyBytes = bodyBytes;
+      if (prior) contexts.delete(request);
+      const result = executeSecLang(program, input, {
+        ...(prior?.requestPhase === 1
+          ? { phases: [2], transaction: prior.transaction }
+          : {}),
+        requestBodyAccess: inspectBody,
+      });
       if (!result.blocked) {
         const hasBufferedRequestBody = (input.bodyBytes?.byteLength ?? 0) > 0 || input.bodyText.length > 0;
         if (!responseRequiresRequestBody && hasBufferedRequestBody)
