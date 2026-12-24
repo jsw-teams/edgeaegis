@@ -1,6 +1,5 @@
 import { asciiLower } from "./bytes.js";
-import { literalPrefilterPlanVersion, literalPrefilterEntries } from "./prefilter-plans.js";
-export function compileFastRegex(source, phraseFiles) {
+export function compileFastRegex(source, phraseFiles, precomputedPlan) {
     const markSource = (fastRegex) => {
         if (fastRegex)
             fastRegex.planSource = source;
@@ -8,10 +7,39 @@ export function compileFastRegex(source, phraseFiles) {
     };
     const prefilterSource = normalizePrefilterSource(source);
     const native = compileNativeFastRegex(source, phraseFiles);
+    const binding = precomputedPlan?.bindings.get(source);
+    if (binding) {
+        const fastRegex = {
+            usesHelpers: true,
+            requiredLiteralIds: binding.ids,
+            requiredLiteralGroupIds: binding.groupIds,
+            requiredLiteralAlternativeIds: binding.alternativeIds,
+            test(value, helpers) {
+                const alternatives = helpers?.hasRequiredLiteralAlternatives?.(value, fastRegex.requiredLiteralAlternativeIds);
+                if (alternatives === false)
+                    return false;
+                if (alternatives === true)
+                    return native?.test(value, helpers);
+                const grouped = helpers?.hasRequiredLiteralGroups?.(value, fastRegex.requiredLiteralGroupIds);
+                if (grouped === false)
+                    return false;
+                if (grouped === true)
+                    return native?.test(value, helpers);
+                const cached = helpers?.hasAnyLiteral?.(value, fastRegex.requiredLiteralIds);
+                if (cached === false)
+                    return false;
+                if (cached === true)
+                    return native?.test(value, helpers);
+                return native?.test(value, helpers);
+            },
+        };
+        return markSource(fastRegex);
+    }
     if (native) {
         const literal = compileRequiredLiteralPrefilter(prefilterSource) ?? compilePrefixLiteralPrefilter(prefilterSource);
         if (!literal)
             return markSource(native);
+        let literalFallback = literal;
         const fastRegex = {
             usesHelpers: true,
             requiredLiterals: literal.requiredLiterals ?? [],
@@ -33,9 +61,16 @@ export function compileFastRegex(source, phraseFiles) {
                     return false;
                 if (cached === true)
                     return native.test(value, helpers);
-                if (literal.test(value, helpers) === false)
+                if (literalFallback?.test(value, helpers) === false)
                     return false;
                 return native.test(value, helpers);
+            },
+            releaseLiteralPlan() {
+                literalFallback?.releaseLiteralPlan?.();
+                literalFallback = undefined;
+                fastRegex.requiredLiterals = [];
+                fastRegex.requiredLiteralGroups = [];
+                fastRegex.requiredLiteralAlternatives = undefined;
             },
         };
         return markSource(fastRegex);
@@ -53,39 +88,8 @@ const MAX_REQUIRED_LITERAL_TERMS = 32_768;
 const MIN_REQUIRED_LITERAL_ALTERNATIVES = 16;
 const MIN_REQUIRED_LITERAL_ALTERNATIVE_GROUPS = 64;
 export const PREFILTER_PLAN_VERSION = 2;
-const generatedPlans = literalPrefilterPlanVersion === PREFILTER_PLAN_VERSION
-    ? new Map(literalPrefilterEntries)
-    : undefined;
 function readPreparedPlan(source) {
-    const raw = generatedPlans?.get(source);
-    if (typeof raw !== "object" || raw === null)
-        return undefined;
-    const value = raw;
-    const validTerm = (term) => typeof term === "string" && term.length > 0 && term.length <= 32768;
-    if (typeof value.caseless !== "boolean" || !Array.isArray(value.searchTerms) ||
-        !value.searchTerms.length || value.searchTerms.length > 32768 ||
-        !value.searchTerms.every(validTerm))
-        return undefined;
-    if (value.searchGroups !== undefined &&
-        (!Array.isArray(value.searchGroups) || !value.searchGroups.length ||
-            value.searchGroups.length > 8 || value.searchGroups.some(group => !Array.isArray(group) || !group.length || !group.every((term) => validTerm(term)))))
-        return undefined;
-    const known = new Set(value.searchTerms);
-    if (value.searchGroups?.some(group => group.some((term) => !known.has(term))))
-        return undefined;
-    if (value.searchAlternatives !== undefined &&
-        (!Array.isArray(value.searchAlternatives) || value.searchAlternatives.length < MIN_REQUIRED_LITERAL_ALTERNATIVES ||
-            value.searchAlternatives.length > MAX_REQUIRED_LITERAL_ALTERNATIVES ||
-            value.searchAlternatives.some(branch => !Array.isArray(branch) || !branch.length ||
-                branch.length > MAX_REQUIRED_LITERAL_GROUPS_PER_ALTERNATIVE || branch.some((group) => !Array.isArray(group) || !group.length || !group.every((term) => validTerm(term))))))
-        return undefined;
-    if (value.searchAlternatives?.some(branch => branch.some((group) => group.some((term) => !known.has(term)))))
-        return undefined;
-    if (value.caseless && value.searchTerms.some(term => term !== term.toLowerCase()))
-        return undefined;
-    if (value.caseless && value.searchAlternatives?.some(branch => branch.some((group) => group.some((term) => term !== term.toLowerCase()))))
-        return undefined;
-    return { caseless: value.caseless, searchTerms: value.searchTerms, searchGroups: value.searchGroups, searchAlternatives: value.searchAlternatives };
+    return describeRequiredLiteralPrefilter(source);
 }
 export function describeFastRegexRequiredLiteralPlan(source) {
     const exactSource = normalizePrefilterSource(source);
@@ -715,21 +719,21 @@ function describeRequiredLiteralPrefilter(source) {
     return { caseless, searchTerms, searchGroups, searchAlternatives };
 }
 function buildRequiredLiteralPrefilter(plan) {
-    const { caseless, searchTerms, searchGroups, searchAlternatives } = plan;
-    const alternatives = searchTerms
+    const alternatives = plan.searchTerms
         .map(escapeRegexLiteral)
         .join("|");
     if (!alternatives || alternatives.length > 32_768)
         return undefined;
     try {
-        const search = alternatives.length <= 1024
+        let search = alternatives.length <= 1024
             ? new RegExp(`(?:${alternatives})`)
             : undefined;
+        let fallbackPlan = plan;
         const fastRegex = {
             usesHelpers: true,
-            requiredLiterals: searchTerms,
-            requiredLiteralGroups: searchGroups,
-            requiredLiteralAlternatives: searchAlternatives,
+            requiredLiterals: plan.searchTerms,
+            requiredLiteralGroups: plan.searchGroups,
+            requiredLiteralAlternatives: plan.searchAlternatives,
             test(value, helpers) {
                 const alternative = helpers?.hasRequiredLiteralAlternatives?.(value, fastRegex.requiredLiteralAlternativeIds);
                 if (alternative === false)
@@ -744,17 +748,27 @@ function buildRequiredLiteralPrefilter(plan) {
                 const cached = helpers?.hasAnyLiteral?.(value, fastRegex.requiredLiteralIds);
                 if (cached !== undefined)
                     return cached ? undefined : false;
+                const activePlan = fallbackPlan;
+                if (!activePlan)
+                    return undefined;
                 if (!(helpers?.isAscii(value) ?? !/[^\x00-\x7f]/.test(value)))
                     return undefined;
-                const searchable = caseless
+                const searchable = activePlan.caseless
                     ? (helpers?.lowercase(value) ?? asciiLower(value))
                     : value;
-                const found = searchTerms.length === 1
-                    ? searchable.includes(searchTerms[0])
+                const found = activePlan.searchTerms.length === 1
+                    ? searchable.includes(activePlan.searchTerms[0])
                     : search
                         ? search.test(searchable)
-                        : searchTerms.some((term) => searchable.includes(term));
+                        : activePlan.searchTerms.some((term) => searchable.includes(term));
                 return found ? undefined : false;
+            },
+            releaseLiteralPlan() {
+                fallbackPlan = undefined;
+                search = undefined;
+                fastRegex.requiredLiterals = [];
+                fastRegex.requiredLiteralGroups = [];
+                fastRegex.requiredLiteralAlternatives = undefined;
             },
         };
         return fastRegex;

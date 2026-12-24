@@ -254,7 +254,7 @@ function compilerError(message, statement) {
   };
 }
 
-function compileSelector(text, regexBackend) {
+function compileSelector(text, regexBackend, requiredLiteralMatcherPlan) {
   const selectors = [];
   const parts = [];
   let begin = 0;
@@ -295,7 +295,7 @@ function compileSelector(text, regexBackend) {
       if (!regexBackend) throw new Error("Regex selectors require the PCRE2 backend");
       const pattern = `(?i)${key.slice(1, -1)}`;
       keyRegex = regexBackend.compile(pattern);
-      keyFastRegex = compileFastRegex(pattern);
+      keyFastRegex = compileFastRegex(pattern, undefined, requiredLiteralMatcherPlan);
     }
     selectors.push({
       negative,
@@ -311,7 +311,7 @@ function compileSelector(text, regexBackend) {
     throw new Error("No positive variable selector");
   return selectors;
 }
-function compileOperator(text, phraseFiles, regexBackend, detectors, fileName) {
+function compileOperator(text, phraseFiles, regexBackend, detectors, fileName, requiredLiteralMatcherPlan) {
   const negated = text.startsWith("!");
   const raw = negated ? text.slice(1) : text;
   const m = /^@([A-Za-z][A-Za-z0-9]*)(?:\s+([\s\S]*))?$/.exec(raw);
@@ -327,7 +327,9 @@ function compileOperator(text, phraseFiles, regexBackend, detectors, fileName) {
     validateMacros(operand);
   }
   let regex: SecLangRegex | undefined;
-  const fastRegex = op === "rx" && !dynamic ? compileFastRegex(operand, phraseFiles) : undefined;
+  const fastRegex = op === "rx" && !dynamic
+    ? compileFastRegex(operand, phraseFiles, requiredLiteralMatcherPlan)
+    : undefined;
   if (op === "rx" && !regexBackend) throw new Error("Regex operators require the PCRE2 backend");
   if (op === "rx" && !dynamic) {
     try {
@@ -531,6 +533,8 @@ export interface CompileSecLangOptions extends SecLangSourceOptions {
   precompiledStatements?: ReturnType<typeof expandSecLangSources>;
   /** Build-verified Aho-Corasick table for the exact static CRS bundle. */
   requiredLiteralMatcherPlan?: RequiredLiteralMatcherPlan;
+  /** Drop compile-only literal fallback data after its IDs are attached to the matcher. */
+  releaseLiteralPlans?: boolean;
 }
 export function compileSecLang(
   source,
@@ -542,6 +546,7 @@ export function compileSecLang(
     detectors,
     precompiledStatements,
     requiredLiteralMatcherPlan,
+    releaseLiteralPlans = false,
     fileName,
     files,
     requestBodyLimit = 2 * 1024 * 1024,
@@ -722,7 +727,7 @@ export function compileSecLang(
         if (stmt.args.length !== 2 || !/^\d+$/.test(stmt.args[0]))
           throw new Error("Malformed SecRuleUpdateTargetById");
         // Exclusion-only target lists are valid updates, unlike standalone rule selectors.
-        const targets = compileSelector(`TX|${stmt.args[1]}`, regexBackend).slice(1);
+        const targets = compileSelector(`TX|${stmt.args[1]}`, regexBackend, requiredLiteralMatcherPlan).slice(1);
         targetUpdates.push({ id: stmt.args[0], targets, statement: stmt });
       } catch (error) {
         unsupported.push(compilerError(String(error.message), stmt));
@@ -742,10 +747,10 @@ export function compileSecLang(
     try {
       const isAction = stmt.directive === "SecAction";
       const [selectorsText, operatorText, actionText = ""] = stmt.args;
-      const selectors = isAction ? [] : compileSelector(selectorsText, regexBackend);
+      const selectors = isAction ? [] : compileSelector(selectorsText, regexBackend, requiredLiteralMatcherPlan);
       const operator = isAction
         ? undefined
-        : compileOperator(operatorText, phraseFiles, regexBackend, detectors, stmt.file);
+        : compileOperator(operatorText, phraseFiles, regexBackend, detectors, stmt.file, requiredLiteralMatcherPlan);
       const explicit = parseActions(isAction ? selectorsText : actionText);
       if (
         isAction &&
@@ -788,6 +793,7 @@ export function compileSecLang(
           control.selectors = compileSelector(
             `TX|!${target.replace(/^!/, "")}`,
             regexBackend,
+            requiredLiteralMatcherPlan,
           ).slice(1);
         }
       }
@@ -917,11 +923,12 @@ export function compileSecLang(
   for (const root of executable) {
     let current = root;
     while (current?.type === "rule") {
-      if (current.operator?.fastRegex?.requiredLiterals?.length)
-        literalFastRegexes.push(current.operator.fastRegex);
-      for (const selector of current.selectors ?? [])
-        if (selector.keyFastRegex?.requiredLiterals?.length)
-          literalFastRegexes.push(selector.keyFastRegex);
+      const fastRegex = current.operator?.fastRegex;
+      if (fastRegex?.usesHelpers && fastRegex.planSource) literalFastRegexes.push(fastRegex);
+      for (const selector of current.selectors ?? []) {
+        const keyFastRegex = selector.keyFastRegex;
+        if (keyFastRegex?.usesHelpers && keyFastRegex.planSource) literalFastRegexes.push(keyFastRegex);
+      }
       current = current.next;
     }
   }
@@ -929,6 +936,8 @@ export function compileSecLang(
     literalFastRegexes,
     requiredLiteralMatcherPlan,
   );
+  if (releaseLiteralPlans && requiredLiteralMatcher)
+    for (const fastRegex of literalFastRegexes) fastRegex.releaseLiteralPlan?.();
   return {
     instructions: executable,
     phaseInstructions,

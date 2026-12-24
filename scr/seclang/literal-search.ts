@@ -183,8 +183,7 @@ function attachPrecomputedLiteralIds(
 ): boolean {
   let hasTerms = false;
   for (const fastRegex of fastRegexes) {
-    if (!(fastRegex.requiredLiterals?.length || fastRegex.requiredLiteralGroups?.length ||
-        fastRegex.requiredLiteralAlternatives?.length)) continue;
+    if (!fastRegex.usesHelpers) continue;
     hasTerms = true;
     if (typeof fastRegex.planSource !== "string") return false;
     const binding = bindings.get(fastRegex.planSource);

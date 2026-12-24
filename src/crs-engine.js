@@ -234,10 +234,13 @@ export async function createCrsWaf(
     ...(bundle.integrity?.digest === literalPrefilterBundleDigest
       ? { requiredLiteralMatcherPlan: literalPrefilterMatcherPlan }
       : {}),
+    releaseLiteralPlans: true,
     requestBodyLimit: maxRequestBodyBytes,
     regexBackend,
     detectors,
   });
+  if (bundle.integrity?.digest === literalPrefilterBundleDigest)
+    literalPrefilterMatcherPlan.bindings.clear();
   const contexts = new WeakMap();
   // The compiled phase index is already built during SecLang compilation.
   // Check the relevant phase buckets directly rather than scanning every rule.
