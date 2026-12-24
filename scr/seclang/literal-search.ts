@@ -221,10 +221,27 @@ function createMatcher(plan: RequiredLiteralMatcherPlan): RequiredLiteralMatcher
   const rootTransitions = new Uint16Array(128);
   for (let edge = edgeOffsets[0]!; edge < edgeOffsets[1]!; edge++)
     rootTransitions[edgeChars[edge]!] = edgeTargets[edge]!;
+  const denseStateIndex = new Uint16Array(stateCount);
+  denseStateIndex.fill(0xffff);
+  let denseStateCount = 0;
+  for (let state = 1; state < stateCount; state++)
+    if (edgeOffsets[state + 1]! - edgeOffsets[state]! >= 4)
+      denseStateIndex[state] = denseStateCount++;
+  const denseTransitions = new Uint16Array(denseStateCount * 128);
+  for (let state = 1; state < stateCount; state++) {
+    const denseIndex = denseStateIndex[state]!;
+    if (denseIndex === 0xffff) continue;
+    const offset = edgeOffsets[state]!;
+    const end = edgeOffsets[state + 1]!;
+    for (let edge = offset; edge < end; edge++)
+      denseTransitions[denseIndex * 128 + edgeChars[edge]!] = edgeTargets[edge]!;
+  }
   let scanGeneration = 0;
 
   const advance = (current: number, code: number): number => {
     if (current === 0) return rootTransitions[code]!;
+    const denseIndex = denseStateIndex[current]!;
+    if (denseIndex !== 0xffff) return denseTransitions[denseIndex * 128 + code]!;
     let low = edgeOffsets[current]!;
     let high = edgeOffsets[current + 1]!;
     if (high - low === 1) return edgeChars[low] === code ? edgeTargets[low]! : 0;

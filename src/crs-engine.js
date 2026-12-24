@@ -6,6 +6,7 @@ import { literalPrefilterBundleDigest, literalPrefilterMatcherPlan } from "../sc
 import { findLastCrsSetupInsertionIndex } from "./crs-ast.js";
 
 const encoder = new TextEncoder();
+const decoder = new TextDecoder();
 const BINARY_RESPONSE_TYPE = /^(?:image|video|audio|font)\//i;
 const BINARY_APPLICATION_TYPES = new Set([
   "application/octet-stream", "application/pdf", "application/zip", "application/gzip",
@@ -14,6 +15,56 @@ const BINARY_APPLICATION_TYPES = new Set([
   "application/ogg", "application/mp4", "application/protobuf", "application/x-protobuf",
   "application/x-tar", "application/epub+zip"
 ]);
+const REQUEST_BODY_SELECTORS = new Set([
+  "ARGS", "ARGS_NAMES", "ARGS_GET", "ARGS_GET_NAMES", "ARGS_POST", "ARGS_POST_NAMES",
+  "ARGS_COMBINED_SIZE", "FILES", "FILES_NAMES", "FILES_COMBINED_SIZE",
+  "INBOUND_DATA_ERROR", "MULTIPART_PART_HEADERS", "MULTIPART_STRICT_ERROR",
+  "REQBODY_ERROR", "REQBODY_ERROR_MSG", "REQBODY_PROCESSOR", "REQBODY_PROCESSOR_ERROR",
+  "REQBODY_PROCESSOR_ERROR_MSG", "REQUEST_BODY", "REQUEST_BODY_LENGTH", "XML",
+]);
+const REQUEST_BODY_MACRO = /%\{\s*(?:ARGS(?:_?[A-Z_]+)?|FILES(?:_?[A-Z_]+)?|INBOUND_DATA_ERROR|MULTIPART_(?:PART_HEADERS|STRICT_ERROR)|REQBODY_[A-Z_]+|REQUEST_BODY(?:_LENGTH)?|XML)(?::|\s|\})/i;
+
+function phaseNeedsRequestBody(program, bundle) {
+  const statements = new Map((bundle.ast ?? []).map((statement) => [
+    `${statement.file}:${statement.line}`,
+    statement,
+  ]));
+  for (const phase of [3, 4, 5]) {
+    for (const root of program.phaseExecutionPlans.get(phase)?.rules ?? []) {
+      for (let rule = root; rule; rule = rule.next) {
+        if (rule.selectors?.some((selector) => REQUEST_BODY_SELECTORS.has(selector.name))) return true;
+        const statement = statements.get(`${rule.file}:${rule.line}`);
+        if (statement?.args?.some((argument) => REQUEST_BODY_MACRO.test(argument))) return true;
+        const hasBodyMacro = (value) => {
+          const text = typeof value === "string"
+            ? value
+            : value instanceof Uint8Array ? decoder.decode(value) : "";
+          return REQUEST_BODY_MACRO.test(text);
+        };
+        if (hasBodyMacro(rule.operator?.operand) ||
+            hasBodyMacro(rule.actions.message) || hasBodyMacro(rule.actions.logdata) ||
+            rule.actions.changes?.some((change) => hasBodyMacro(change.name) || hasBodyMacro(change.value)) ||
+            rule.actions.initializers?.some((initializer) => hasBodyMacro(initializer.key))) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function releaseRequestBodyContext(input, transaction) {
+  // Request and response rules share the transaction. Once the request phases
+  // have completed, the built-in CRS response phases need only TX state. Drop
+  // buffered upload bytes and parsed ARGS/FILES so in-flight uploads do not
+  // remain pinned for the lifetime of the upstream response.
+  delete input.bodyBytes;
+  delete input.bodyText;
+  transaction.body = undefined;
+  transaction.bodyParseError = undefined;
+  transaction.bodyErrorMessage = undefined;
+  transaction.postArgsNames = undefined;
+  transaction.argsEntries = undefined;
+  transaction.argsNames = undefined;
+}
 
 function executeSecLang(program, request, options = {}) {
   return executeSecLangWithDiagnostics(program, request, {
@@ -250,6 +301,7 @@ export async function createCrsWaf(
   );
   const inspectsResponseHeaders = hasExecutablePhase(3);
   const inspectsResponseBody = hasExecutablePhase(4);
+  const responseRequiresRequestBody = phaseNeedsRequestBody(program, bundle);
 
   const inspector = {
     inspect({ request, bodyBytes, bodyText, clientIp, inspectBody = true }) {
@@ -269,7 +321,12 @@ export async function createCrsWaf(
         remoteAddr: clientIp,
       };
       const result = executeSecLang(program, input, { requestBodyAccess: inspectBody });
-      if (!result.blocked) contexts.set(request, { input, transaction: result.transaction });
+      if (!result.blocked) {
+        const hasBufferedRequestBody = (input.bodyBytes?.byteLength ?? 0) > 0 || input.bodyText.length > 0;
+        if (!responseRequiresRequestBody && hasBufferedRequestBody)
+          releaseRequestBodyContext(input, result.transaction);
+        contexts.set(request, { input, transaction: result.transaction });
+      }
       return ruleHit(result, "request");
     },
     async inspectResponse({ request, response, tryReserveBuffer = () => true, releaseBuffer = () => {} }) {
@@ -351,6 +408,7 @@ export async function createCrsWaf(
     stats: {
       get sourceRules() { return program.sourceRules; },
       get executableRules() { return program.supportedRules; },
+      responseRequiresRequestBody,
     },
   };
   return inspector;

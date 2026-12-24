@@ -166,7 +166,23 @@ function selectorSignature(selectors) {
     return signature;
 }
 function selectorCacheStateKey(phase, context) {
-    return `${phase}\0${context.requestBodyAccess}\0${context.responseBodyAccess}\0${context.processor}\0${context.forceBody}`;
+    const cache = context.executionCache;
+    if (cache?.selectorStatePhase === phase &&
+        cache.selectorStateRequestBodyAccess === context.requestBodyAccess &&
+        cache.selectorStateResponseBodyAccess === context.responseBodyAccess &&
+        cache.selectorStateProcessor === context.processor &&
+        cache.selectorStateForceBody === context.forceBody)
+        return cache.selectorStateKey;
+    const key = `${phase}\0${context.requestBodyAccess}\0${context.responseBodyAccess}\0${context.processor}\0${context.forceBody}`;
+    if (cache) {
+        cache.selectorStatePhase = phase;
+        cache.selectorStateRequestBodyAccess = context.requestBodyAccess;
+        cache.selectorStateResponseBodyAccess = context.responseBodyAccess;
+        cache.selectorStateProcessor = context.processor;
+        cache.selectorStateForceBody = context.forceBody;
+        cache.selectorStateKey = key;
+    }
+    return key;
 }
 const BYTE_COLLECTIONS = new Set([
     "ARGS",

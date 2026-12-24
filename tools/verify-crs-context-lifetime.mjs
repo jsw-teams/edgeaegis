@@ -1,0 +1,84 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createCrsWaf } from "../src/crs-engine.js";
+
+const root = resolve(fileURLToPath(new URL("../", import.meta.url)));
+const read = (path) => readFile(resolve(root, path));
+const [bundleBytes, pcre2Bytes, injectionBytes] = await Promise.all([
+  read("rules/seclang-bundle.json"),
+  read("scr/seclang/vendor/pcre2.wasm"),
+  read("scr/seclang/vendor/libinjection.wasm"),
+]);
+const [pcre2Module, injectionModule] = await Promise.all([
+  WebAssembly.compile(pcre2Bytes),
+  WebAssembly.compile(injectionBytes),
+]);
+const modules = { pcre2Module, injectionModule };
+const bundle = JSON.parse(bundleBytes);
+const fullCrs = await createCrsWaf(bundle, modules);
+assert.equal(fullCrs.stats.responseRequiresRequestBody, false,
+  "the complete upstream CRS response rules do not require buffered request bodies");
+
+const benignBody = JSON.stringify({ note: "ordinary upload" });
+const benign = new Request("https://example.test/upload", {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: benignBody,
+});
+assert.equal(fullCrs.inspect({
+  request: benign,
+  bodyText: benignBody,
+  bodyBytes: new TextEncoder().encode(benignBody),
+  clientIp: "192.0.2.4",
+  inspectBody: true,
+}), null);
+assert.equal(await fullCrs.inspectResponse({ request: benign, response: new Response("ok") }), null);
+const attack = new Request("https://example.test/?q=%3Cscript%3Ealert(1)%3C/script%3E");
+assert.ok(fullCrs.inspect({ request: attack, clientIp: "192.0.2.4", inspectBody: false }), "complete CRS must still block XSS");
+fullCrs.dispose();
+
+const requestBodyBundle = {
+  version: 1,
+  format: "seclang-source-bundle",
+  source: 'SecRule REQUEST_BODY "@contains upload-marker" "id:1001001,phase:3,deny,status:403"\n',
+  files: {},
+};
+const requestBodyRule = await createCrsWaf(requestBodyBundle, modules);
+assert.equal(requestBodyRule.stats.responseRequiresRequestBody, true,
+  "custom response rules that read request bodies must retain the request context");
+const uploadBody = JSON.stringify({ value: "upload-marker" });
+const upload = new Request("https://example.test/upload", {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: uploadBody,
+});
+assert.equal(requestBodyRule.inspect({
+  request: upload,
+  bodyText: uploadBody,
+  bodyBytes: new TextEncoder().encode(uploadBody),
+  clientIp: "192.0.2.4",
+}), null);
+const responseHit = await requestBodyRule.inspectResponse({ request: upload, response: new Response("ok") });
+assert.equal(responseHit?.rule?.id, "seclang-1001001",
+  "a response-phase request-body rule must remain executable");
+requestBodyRule.dispose();
+
+const requestBodyMacroBundle = {
+  version: 1,
+  format: "seclang-source-bundle",
+  source: "SecRule REQUEST_URI \"@contains /upload\" \"id:1001002,phase:3,pass,nolog,setvar:'tx.marker=%{REQUEST_BODY}'\"\n",
+  files: {},
+};
+const requestBodyMacroRule = await createCrsWaf(requestBodyMacroBundle, modules);
+assert.equal(requestBodyMacroRule.stats.responseRequiresRequestBody, true,
+  "compiled action macros that read request bodies must retain request context");
+requestBodyMacroRule.dispose();
+
+console.log(JSON.stringify({
+  fullCrsRequestBodyReleased: !fullCrs.stats.responseRequiresRequestBody,
+  fullCrsAttackBlocked: true,
+  customResponseRequestBodyPreserved: !!responseHit,
+  customResponseRequestBodyMacroPreserved: requestBodyMacroRule.stats.responseRequiresRequestBody,
+}));

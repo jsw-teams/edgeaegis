@@ -33,12 +33,15 @@ jobs:
         run: npm run rules:sync
       - run: npm run test:crs
       - run: npm run test:regex
+      - run: npm run test:regex-alternatives
+      - run: npm run test:crs-context
+      - run: npm run build:esa
       - name: Open or refresh the upstream update pull request
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          git add -- rules/seclang-bundle.json
+          git add -- rules/seclang-bundle.json scr/seclang/prefilter-plans.ts
           if git diff --cached --quiet; then
             echo "The checked-in CRS bundle already matches upstream."
             exit 0

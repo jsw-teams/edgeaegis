@@ -35,7 +35,7 @@ EdgeAegis 是零运行时第三方依赖的跨平台 Fetch API 应用防火墙�
    - 明确将虚拟补丁定位为临时缓解层（`temporaryMitigation: true`）。
    - 支持 `user` 与 `upstream` 优先级、`observe` / `canary` / `enforce` 模式、过期时间、路由/方法限定、完整 CRUD（`upsertPatch`、`removePatch`、`setPatchEnabled`）与回滚。
    - 未验证候选规则（`verified !== true`）严禁进入生产拦截。
-   - 提供定时与手动触发的同步工作流 `.github/workflows/rule-sync.yml`。
+   - 每日检查上游 CRS 发布；通过逐文件哈希、完整规则语义、正则和 ESA 包验证后创建可审阅的更新 PR。
 
 5. **分布式共享安全情报网络（`src/shared-intel.js`、`src/intel-server.js`）**
    - 上传、订阅与自动应用三者独立显式开启（默认全部关闭 / opt-in）。
@@ -71,7 +71,7 @@ git push origin HEAD:main
 | `npm run test:body-stream` | 校验大请求分块读取、完整检查、原字节回放和串行内存槽 |
 | `npm run test:ip-groups` | 校验 CIDR IP 组匹配 |
 | `npm run test` | 执行依赖审计、CRS 编译及全量测试 |
-| `npm run rules:sync` | 拉取、校验并编译最新 OWASP CRS 规则包 |
+| `npm run rules:sync` | 拉取、校验、编译最新 OWASP CRS 规则并重新生成共享匹配计划 |
 | `npm run cve:sync` | 执行 CVE 虚拟补丁调研同步（支持 `--dry-run` 与 `--offline`） |
 
 ## 文档

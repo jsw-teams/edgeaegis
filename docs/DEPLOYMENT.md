@@ -53,7 +53,7 @@ Each host still requires a one-time runtime entry and trusted client-IP source b
 
 ## Rule and CVE sync
 
-- OWASP CRS sync: `npm run rules:sync` (manual) or `.github/workflows/rule-sync.yml` (scheduled weekly).
+- OWASP CRS sync: `npm run rules:sync` (manual). `.github/workflows/update-crs.yml` checks upstream releases daily and opens or refreshes a pull request only after per-file hashes, complete rule execution, regex behavior, and the ESA bundle pass validation. The generated literal matcher plan is committed with the same bundle so all hosts use the same compiled rules.
 - CVE virtual patch research sync: `npm run cve:sync -- --dry-run` (unverified candidates stay `pending_research` and are never auto-enabled for blocking).
 
 ## Shared intelligence service (optional)

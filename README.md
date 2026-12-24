@@ -35,7 +35,7 @@ EdgeAegis is a zero-runtime-dependency Fetch API firewall and reverse proxy for 
    - Treats virtual patches explicitly as temporary mitigations (`temporaryMitigation: true`).
    - Supports `user` vs `upstream` priority, `observe` / `canary` / `enforce` modes, expiry, route/method scoping, CRUD (`upsertPatch`, `removePatch`, `setPatchEnabled`), and rollback.
    - Unverified candidate rules (`verified !== true`) are strictly barred from production blocking.
-   - Automated scheduled + manual sync workflow in `.github/workflows/rule-sync.yml`.
+   - Daily upstream release checks open a reviewable CRS update pull request after hash, semantic, regex, and ESA bundle validation.
 
 5. **Distributed Shared Security Intelligence (`src/shared-intel.js`, `src/intel-server.js`)**
    - Separate opt-in controls: `uploadEnabled`, `subscribeEnabled`, `autoApplyMode` (`off` | `observe` | `high_confidence_block`). All default to disabled.
@@ -69,7 +69,7 @@ For the one-time host connection and trusted client-IP source, see [docs/DEPLOYM
 | `npm run test:security` | Verify adaptive risk, challenge, virtual patch, shared intel, and shield integration |
 | `npm run test:ip-groups` | Verify CIDR IP group matching |
 | `npm run test` | Run full dependency audit, CRS build, regex/base64/form/IP/security/CRS tests |
-| `npm run rules:sync` | Fetch, verify, and compile latest OWASP CRS bundle |
+| `npm run rules:sync` | Fetch, verify, compile, and regenerate the shared CRS matcher plan |
 | `npm run cve:sync` | Run CVE virtual patch research sync (`--dry-run`, `--offline` supported) |
 
 ## Docs
