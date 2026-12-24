@@ -225,10 +225,11 @@ export async function createCrsWaf(
   ]);
   const program = compileSecLang(source, {
     strict: true,
-    // Compile the complete static rule set before the inspector is published.
-    // Deferring PCRE2 compilation makes the first business request pay for
-    // hundreds of rule compiles and can exceed edge per-request CPU budgets.
-    lazyRegex: false,
+    // Keep the full rule graph compiled, but defer each PCRE2 pattern until its
+    // exact conservative prefilter says the request could match it. This keeps
+    // cold isolates from compiling hundreds of irrelevant patterns while every
+    // CRS rule remains eligible for execution on the request that needs it.
+    lazyRegex: true,
     files: bundle.files,
     ...(precompiledStatements ? { precompiledStatements } : {}),
     ...(bundle.integrity?.digest === literalPrefilterBundleDigest
