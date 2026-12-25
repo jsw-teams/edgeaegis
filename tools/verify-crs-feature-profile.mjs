@@ -38,6 +38,11 @@ assert.equal(inspector.inspect({ request: request("https://example.test/health")
   "ordinary request headers and URI must not create a blocking feature hit");
 assert.equal(inspector.inspect({ request: request("https://example.test/?q=%27%20OR%201%3D1--") })?.rule?.id,
   "stream-libinjection-sqli", "encoded SQLi must reach the CRS libinjection detector");
+const unionSqli = inspector.inspect({ request: request("https://example.test/?q=1%20UNION%20SELECT%20password%20FROM%20users") });
+assert.equal(unionSqli?.rule?.id, "edge-partial-sqli-union-select");
+assert.equal(unionSqli?.rule?.crsRuleId, "942100");
+assert.equal(inspector.inspect({ request: request("https://example.test/api", "SQL UNION SELECT combines rows across tables.") }), null,
+  "ordinary SQL terminology without a query structure must not become a SQLi block");
 const xssBody = "{\"q\":\"<script>alert(1)</script>\"}";
 assert.equal(inspector.inspect({ request: request("https://example.test/api", xssBody), bodyBytes: new TextEncoder().encode(xssBody) })?.rule?.id,
   "stream-libinjection-xss", "structured request content must reach the CRS libinjection detector");
@@ -97,6 +102,6 @@ assert.equal(businessCalls, 1, "only the benign request should reach the busines
 
 console.log(JSON.stringify({
   crsVersion: bundle.files["owasp-crs/rules/REQUEST-942-APPLICATION-ATTACK-SQLI.conf"]?.match(/ver:'OWASP_CRS\/([^']+)'/)?.[1],
-  checked: ["benign", "942100 SQLi", "941100 XSS", "930110 traversal", "930120 restricted file", "934110 metadata SSRF", "LFI supplemental", "RCE", "SSRF loopback", "protocol NUL", "944150 JNDI", "Node exec", "shield integration"],
+  checked: ["benign", "942100 libinjection SQLi", "942100 UNION SELECT", "941100 XSS", "930110 traversal", "930120 restricted file", "934110 metadata SSRF", "LFI supplemental", "RCE", "SSRF loopback", "protocol NUL", "944150 JNDI", "Node exec", "shield integration"],
   edgeInspector: "selected CRS signals",
 }));

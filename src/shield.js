@@ -21,7 +21,7 @@ import { createRequestFeatureScannerForRequest, requestFeatureFamilies } from ".
 const UTF8_DECODER = new TextDecoder();
 const NOOP = () => {};
 const NATIVE_RULE_ID = /^seclang-\d{1,12}$/;
-const PARTIAL_CRS_SIGNAL_ID = /^edge-partial-(?:protocol-nul|lfi-path|restricted-file|sensitive-file|rce-command|ssrf-metadata|ssrf-loopback|php-wrapper|java-jndi|node-exec)$/;
+const PARTIAL_CRS_SIGNAL_ID = /^edge-partial-(?:sqli-union-select|protocol-nul|lfi-path|restricted-file|sensitive-file|rce-command|ssrf-metadata|ssrf-loopback|php-wrapper|java-jndi|node-exec)$/;
 const STREAM_INSPECTION_THRESHOLD_BYTES = 256 * 1024;
 
 function createStreamInspectedRequest(request, maxBytes, scanner, enforce) {

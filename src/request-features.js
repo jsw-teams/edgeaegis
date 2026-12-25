@@ -4,6 +4,7 @@ const DEFAULT_DEEP_SCAN_CHARS = 64 * 1024;
 const DEFAULT_LEXICAL_SCAN_BYTES = 128 * 1024;
 const FEATURE_HINT_PATTERN = /(?:<\?php|<\?=|\binformation_schema\b|\bbenchmark\s*\(|\bsleep\s*\(|\b(?:union|select|insert|update|delete|drop)\b|<|\b(?:javascript|vbscript)\s*:|\bon[a-z]{2,24}\s*=|\.\.|\/etc\/|\.env\b|\.git\b|\.svn\b|php:\/\/|file:\/\/|\$\(|`|\bcurl\b|\bwget\b|\bpython\b|\bperl\b|\bpowershell\b|\bbash\b|\bsh\s+-c\b|\bcmd(?:\.exe)?\b|\bnc\b|169\.254\.169\.254|127\.0\.0\.1|metadata\.google\.internal|\blocalhost\b|::1|:\/\/|\b(?:assert|system|passthru|shell_exec)\s*\(|\$\{\s*jndi|\b(?:ognl|classloader)\b|runtime\.getruntime\s*\(|__proto__|constructor\.constructor|child_process|process\.mainmodule|\brequire\s*\()/gi;
 const CONFIRMED_SIGNATURES = Object.freeze([
+  ["edge-partial-sqli-union-select", "sqli", "942100", /(?:^|[?&=\s"'(])(?:\d{1,10}|['"])\s*union(?:\s+all)?\s+select\b[\s\S]{0,128}\bfrom\s+[a-z_$][\w$]*\b/i],
   ["edge-partial-protocol-nul", "protocol", undefined, /\u0000/],
   ["edge-partial-lfi-path", "lfi", "930110", /\.\.(?:\/|\\)/i],
   ["edge-partial-restricted-file", "lfi", "930120", /\/etc\/(?:passwd|shadow)(?:[\/?#\s]|$)/i],
