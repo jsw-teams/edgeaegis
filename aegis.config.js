@@ -21,7 +21,9 @@ export default {
     maxBufferedBodyBytes: 16 * 1024 * 1024, // 每实例共享缓冲预算；更大的单次请求串行分块读入
     maxUrlLength: 2048,              // URL 最大长度
     maxHeadersCount: 64,             // 标准化后的请求头名称数量上限
-    maxConcurrentRequests: 128,      // 单实例最大并发请求数（超限返回 503 背压保护）
+    maxConcurrentRequests: 128,      // 单实例正在执行的请求上限
+    maxQueuedRequests: 128,          // bounded short-burst queue shared by every adapter
+    maxQueueWaitMs: 25,               // keep burst smoothing below one request timeout window
     upstreamTimeoutMs: 10000         // 上游回源超时 10 秒
   },
 
@@ -84,14 +86,15 @@ export default {
     minAnomalyRpm: 30
   },
 
-  // 可选的上游 WAF 控制 API。留空 endpoint 时本地 L0/L2 完整工作；配置后，
-  // 达到 L2 报告门槛时异步发送去标识化证据。API 可回传有版本和短 TTL 的
-  // L0 令牌桶策略；token 只从云平台密钥 EDGEAEGIS_UPSTREAM_WAF_TOKEN 读取。
+  // 共享的上游 WAF 控制 API。L0 确认临时封禁后异步发送 IP 与 TTL；
+  // L2 只发送去标识化聚合证据，API 可回传有版本和短 TTL 的 L0 策略。
+  // 所有消息经有界、合并的实例队列发送；token 只从云平台密钥读取。
   upstreamWafApi: {
     endpoint: "",
     tokenBinding: "EDGEAEGIS_UPSTREAM_WAF_TOKEN",
     service: "edgeaegis",
     timeoutMs: 1500,
+    ipBlockTtlSeconds: 300,
     acceptPolicies: true
   },
 

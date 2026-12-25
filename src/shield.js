@@ -43,6 +43,8 @@ export function createShield(config = {}, runtime = {}) {
     maxUrlLength: config.limits?.maxUrlLength ?? 2048,
     maxHeadersCount: config.limits?.maxHeadersCount ?? 64,
     maxConcurrentRequests: config.limits?.maxConcurrentRequests ?? 128,
+    maxQueuedRequests: config.limits?.maxQueuedRequests ?? 128,
+    maxQueueWaitMs: config.limits?.maxQueueWaitMs ?? 25,
     upstreamTimeoutMs: config.limits?.upstreamTimeoutMs ?? 10000
   };
   for (const [name, value, minimum, maximum] of [
@@ -51,6 +53,8 @@ export function createShield(config = {}, runtime = {}) {
     ["maxUrlLength", limits.maxUrlLength, 128, 65536],
     ["maxHeadersCount", limits.maxHeadersCount, 8, 256],
     ["maxConcurrentRequests", limits.maxConcurrentRequests, 1, 10000],
+    ["maxQueuedRequests", limits.maxQueuedRequests, 0, 10000],
+    ["maxQueueWaitMs", limits.maxQueueWaitMs, 1, 250],
     ["upstreamTimeoutMs", limits.upstreamTimeoutMs, 1, 120000]
   ]) {
     if (!Number.isSafeInteger(value) || value < minimum || value > maximum)
@@ -96,6 +100,7 @@ export function createShield(config = {}, runtime = {}) {
     rule && rule.id && rule.pattern instanceof RegExp && rule.target === "headers"
   );
   const onAdaptiveReport = typeof runtime.onAdaptiveReport === "function" ? runtime.onAdaptiveReport : null;
+  const onIpBan = typeof runtime.onIpBan === "function" ? runtime.onIpBan : null;
   const reportedAdaptiveEvidence = new Set();
   const functions = runtime.functions || {};
   const securityHeaders = Object.entries(config.securityHeaders || {});
@@ -161,6 +166,7 @@ export function createShield(config = {}, runtime = {}) {
   }
 
   let activeRequests = 0;
+  const admissionQueue = [];
   let bufferedBodyBytes = 0;
   let largeBodyBufferActive = false;
   const bufferWaiters = [];
@@ -177,6 +183,8 @@ export function createShield(config = {}, runtime = {}) {
     blockedVirtualPatch: 0,
     blockedSharedIntel: 0,
     rejectedOverload: 0,
+    queuedRequests: 0,
+    queueTimeouts: 0,
     proxied: 0,
     functionCalls: 0,
     moduleUnavailable: 0,
@@ -218,6 +226,59 @@ export function createShield(config = {}, runtime = {}) {
       p95UpperBoundMs,
       buckets: [...functionRuntime.buckets],
     };
+  }
+
+  function admitRequest(request) {
+    if (activeRequests < limits.maxConcurrentRequests) {
+      activeRequests += 1;
+      return Promise.resolve(true);
+    }
+    if (limits.maxQueuedRequests === 0 || admissionQueue.length >= limits.maxQueuedRequests) {
+      stats.rejectedOverload += 1;
+      return Promise.resolve(false);
+    }
+    stats.queuedRequests += 1;
+    return new Promise((resolve) => {
+      const waiter = { request, resolve, timer: undefined, abort: undefined, settled: false };
+      const finish = (admitted, timedOut = false) => {
+        if (waiter.settled) return;
+        waiter.settled = true;
+        clearTimeout(waiter.timer);
+        request.signal.removeEventListener("abort", waiter.abort);
+        if (!admitted) {
+          const index = admissionQueue.indexOf(waiter);
+          if (index >= 0) admissionQueue.splice(index, 1);
+          if (timedOut) {
+            stats.queueTimeouts += 1;
+            stats.rejectedOverload += 1;
+          }
+        }
+        resolve(admitted);
+      };
+      waiter.finish = finish;
+      waiter.abort = () => finish(false);
+      waiter.timer = setTimeout(() => finish(false, true), limits.maxQueueWaitMs);
+      if (request.signal.aborted) {
+        finish(false);
+        return;
+      }
+      request.signal.addEventListener("abort", waiter.abort, { once: true });
+      admissionQueue.push(waiter);
+    });
+  }
+
+  function releaseRequestSlot() {
+    while (admissionQueue.length) {
+      const waiter = admissionQueue.shift();
+      if (waiter.settled) continue;
+      if (waiter.abort && waiter.request?.signal?.aborted) {
+        waiter.finish(false);
+        continue;
+      }
+      waiter.finish(true);
+      return; // Transfer the occupied slot directly to the next queued request.
+    }
+    activeRequests = Math.max(0, activeRequests - 1);
   }
 
   function applySecurityHeaders(response, extraHeaders) {
@@ -520,15 +581,13 @@ export function createShield(config = {}, runtime = {}) {
       clientIp: ctx.clientIp || "",
     } : undefined;
 
-    // 1. 高并发背压保护
-    if (activeRequests >= limits.maxConcurrentRequests) {
-      stats.rejectedOverload += 1;
+    // 1. Smooth short bursts with a small, bounded queue before returning overload.
+    if (!await admitRequest(request)) {
       const response = makeErrorResponse(request, 503, "server_overloaded");
       response.headers.set("retry-after", "1");
       return response;
     }
 
-    activeRequests += 1;
     let releaseBodyReservation = NOOP;
     try {
       // 2. URL 与 Host 边界检查
@@ -839,7 +898,7 @@ export function createShield(config = {}, runtime = {}) {
           }
           if (waf.mode === "block") {
             if (!rateLimitExempt) {
-              rateLimiter.recordAttack(clientIp);
+              const tempBanned = rateLimiter.recordAttack(clientIp);
               adaptiveRisk.attack(clientIp, Date.now(), {
                 ...riskMeta,
                 ruleId: hit.rule.id,
@@ -847,6 +906,11 @@ export function createShield(config = {}, runtime = {}) {
                 severity: "high",
                 path: url.pathname,
               });
+              if (tempBanned && onIpBan) {
+                try {
+                  onIpBan(clientIp, { env: ctx.env, executionContext: ctx.ctx });
+                } catch { /* Remote L1 synchronization cannot change the local block. */ }
+              }
             }
             return makeBlockedResponse(request, hit.status || 403, "waf_blocked", hit.rule.id);
           }
@@ -943,7 +1007,7 @@ export function createShield(config = {}, runtime = {}) {
       return makeErrorResponse(request, 500, "internal_error");
     } finally {
       releaseBodyReservation();
-      activeRequests -= 1;
+      releaseRequestSlot();
     }
   }
 
@@ -959,6 +1023,7 @@ export function createShield(config = {}, runtime = {}) {
       ...stats,
       functionRuntime: functionRuntimeSnapshot(),
       activeRequests,
+      admissionQueueLength: admissionQueue.length,
       bufferedBodyBytes,
       largeBodyBufferActive,
       largeBodyBufferWaiters: largeBodyWaiters.length,

@@ -40,6 +40,12 @@ export function createSharedRuntime(wafInspector, options = {}) {
         onPolicy: (policy) => modules["reviewed-l0"].installPolicy(policy),
       });
     },
+    onIpBan: (clientIp, context) => {
+      modules["upstream-waf-api"].publishBlock(clientIp, {
+        env: context?.env,
+        executionContext: context?.executionContext || context?.ctx,
+      });
+    },
     htmlErrors,
     ...(typeof options.onEvent === "function" ? { onEvent: options.onEvent } : {}),
   });

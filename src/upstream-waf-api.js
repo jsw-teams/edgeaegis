@@ -1,3 +1,5 @@
+import { parseIp } from "./ip-address.js";
+
 const BINDING_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
 const ROUTE_ID = /^[a-z][a-z0-9._-]{0,63}$/;
 const EVIDENCE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$/;
@@ -39,8 +41,11 @@ function normalizeConfig(raw = {}) {
   const timeoutMs = raw.timeoutMs ?? 1500;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 10000)
     throw new RangeError("upstreamWafApi.timeoutMs must be from 1 to 10000");
+  const ipBlockTtlSeconds = raw.ipBlockTtlSeconds ?? 300;
+  if (!Number.isSafeInteger(ipBlockTtlSeconds) || ipBlockTtlSeconds < 1 || ipBlockTtlSeconds > 86400)
+    throw new RangeError("upstreamWafApi.ipBlockTtlSeconds must be from 1 to 86400");
   return Object.freeze({ endpoint: url?.toString() || "", tokenBinding, service, timeoutMs,
-    acceptPolicies: raw.acceptPolicies !== false });
+    ipBlockTtlSeconds, acceptPolicies: raw.acceptPolicies !== false });
 }
 
 async function readSmallJson(response) {
@@ -139,6 +144,74 @@ export function createUpstreamWafApi(raw = {}, { fetchImpl = globalThis.fetch, t
   if (tokenProvider !== undefined && typeof tokenProvider !== "function")
     throw new TypeError("tokenProvider must be a function");
 
+  // One short queue per isolate prevents a freshly scaled edge fleet from
+  // opening one control-plane connection per learned route at the same instant.
+  // Reports are de-identified and safe to coalesce by route; request decisions
+  // never wait for this queue.
+  const pendingReports = new Map();
+  const pendingBlocks = new Map();
+  let nextPublishAt = Date.now() + Math.floor(Math.random() * 3000);
+  let pumpPromise;
+
+  async function sendReport(job) {
+    const controller = new AbortController();
+    let timer;
+    try {
+      timer = setTimeout(() => controller.abort(new Error("upstream_waf_timeout")), config.timeoutMs);
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const signature = await sign(job.token, timestamp, job.body);
+      const response = await fetchImpl(config.endpoint, {
+        method: "POST",
+        redirect: "error",
+        signal: controller.signal,
+        headers: {
+          "content-type": "application/json",
+          "x-edgeaegis-service": config.service,
+          "x-edgeaegis-timestamp": timestamp,
+          "x-edgeaegis-signature": signature,
+        },
+        body: job.body,
+      });
+      if (!response.ok || !config.acceptPolicies || typeof job.onPolicy !== "function") {
+        await response.body?.cancel().catch(() => {});
+        return;
+      }
+      const result = await readSmallJson(response);
+      if (result?.policy && typeof result.policy === "object" && !Array.isArray(result.policy) &&
+          conservativePolicy(result.policy)) {
+        const rawPolicy = JSON.stringify(result.policy);
+        if (rawPolicy.length <= MAX_REPLY_BYTES) job.onPolicy(rawPolicy);
+      }
+    } catch {
+      // Control-plane outages cannot change the request decision or response.
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function drainReports() {
+    while (pendingBlocks.size || pendingReports.size) {
+      const source = pendingBlocks.size ? pendingBlocks : pendingReports;
+      const [key, job] = source.entries().next().value;
+      source.delete(key);
+      const delay = nextPublishAt - Date.now();
+      if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+      await sendReport(job);
+      // Keep connection creation spread out during a burst of new isolates.
+      nextPublishAt = Date.now() + 40 + Math.floor(Math.random() * 80);
+    }
+  }
+
+  function pumpReports() {
+    if (pumpPromise) return pumpPromise;
+    let attempt;
+    attempt = Promise.resolve().then(drainReports).finally(() => {
+      if (pumpPromise === attempt) pumpPromise = undefined;
+    });
+    pumpPromise = attempt;
+    return attempt;
+  }
+
   function publish(report, { env = {}, executionContext, onPolicy } = {}) {
     if (!config.endpoint || !env || typeof env !== "object") return;
     let token;
@@ -146,42 +219,11 @@ export function createUpstreamWafApi(raw = {}, { fetchImpl = globalThis.fetch, t
     catch { return; }
     const body = eventPayload(config.service, report);
     if (typeof token !== "string" || token.length < 32 || token.length > 8192 || !body) return;
-
-    const controller = new AbortController();
-    let timer;
-    const task = (async () => {
-      try {
-        timer = setTimeout(() => controller.abort(new Error("upstream_waf_timeout")), config.timeoutMs);
-        const timestamp = String(Math.floor(Date.now() / 1000));
-        const signature = await sign(token, timestamp, body);
-        const response = await fetchImpl(config.endpoint, {
-          method: "POST",
-          redirect: "error",
-          signal: controller.signal,
-          headers: {
-            "content-type": "application/json",
-            "x-edgeaegis-service": config.service,
-            "x-edgeaegis-timestamp": timestamp,
-            "x-edgeaegis-signature": signature,
-          },
-          body,
-        });
-        if (!response.ok || !config.acceptPolicies || typeof onPolicy !== "function") {
-          await response.body?.cancel().catch(() => {});
-          return;
-        }
-        const result = await readSmallJson(response);
-        if (result?.policy && typeof result.policy === "object" && !Array.isArray(result.policy) &&
-            conservativePolicy(result.policy)) {
-          const rawPolicy = JSON.stringify(result.policy);
-          if (rawPolicy.length <= MAX_REPLY_BYTES) onPolicy(rawPolicy);
-        }
-      } catch {
-        // Control-plane outages cannot change the request decision or response.
-      } finally {
-        clearTimeout(timer);
-      }
-    })();
+    if (!pendingReports.has(report.routeId) && pendingReports.size >= 32)
+      pendingReports.delete(pendingReports.keys().next().value);
+    pendingReports.delete(report.routeId);
+    pendingReports.set(report.routeId, { body, token, onPolicy });
+    const task = pumpReports();
     if (typeof executionContext?.waitUntil === "function") {
       try { executionContext.waitUntil(task); } catch { void task; }
     } else {
@@ -190,5 +232,29 @@ export function createUpstreamWafApi(raw = {}, { fetchImpl = globalThis.fetch, t
     return task;
   }
 
-  return Object.freeze({ publish, config });
+  function publishBlock(ip, { env = {}, executionContext } = {}) {
+    if (!config.endpoint || !env || typeof env !== "object") return;
+    let token;
+    let canonical;
+    try {
+      token = tokenProvider ? tokenProvider(env) : env[config.tokenBinding];
+      canonical = parseIp(ip).toString();
+    } catch { return; }
+    if (typeof token !== "string" || token.length < 32 || token.length > 8192) return;
+    const body = JSON.stringify({ action: "apply", ip: canonical, ttlSeconds: config.ipBlockTtlSeconds });
+    if (encoder.encode(body).byteLength > MAX_REQUEST_BYTES) return;
+    if (!pendingBlocks.has(canonical) && pendingBlocks.size >= 20)
+      pendingBlocks.delete(pendingBlocks.keys().next().value);
+    pendingBlocks.delete(canonical);
+    pendingBlocks.set(canonical, { body, token });
+    const task = pumpReports();
+    if (typeof executionContext?.waitUntil === "function") {
+      try { executionContext.waitUntil(task); } catch { void task; }
+    } else {
+      void task;
+    }
+    return task;
+  }
+
+  return Object.freeze({ publish, publishBlock, config });
 }

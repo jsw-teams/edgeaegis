@@ -98,7 +98,7 @@ function unavailableReviewedProtection() {
 }
 
 function unavailableUpstreamWafApi() {
-  return Object.freeze({ publish() { return Promise.resolve(false); } });
+  return Object.freeze({ publish() { return Promise.resolve(false); }, publishBlock() { return Promise.resolve(false); } });
 }
 
 /** Firewall feature modules initialize independently and publish readiness without exposing errors. */
