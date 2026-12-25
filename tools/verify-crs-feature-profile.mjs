@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import bundle from "../rules/seclang-bundle.json" with { type: "json" };
-import { createCrsFeatureInspector } from "../src/crs-feature-engine.js";
+import { createCrsFeatureInspector } from "edgeaegis/crs/feature";
 import { createShield } from "../src/shield.js";
 import { createFirewallModules } from "../src/firewall/modules.js";
 

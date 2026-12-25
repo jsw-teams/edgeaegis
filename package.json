@@ -1,6 +1,6 @@
 {
   "name": "edgeaegis",
-  "version": "2026.12.59",
+  "version": "2026.12.60",
   "description": "Edge firewall and reverse proxy with the complete native SecLang and OWASP CRS engine.",
   "license": "Apache-2.0",
   "repository": {
@@ -85,6 +85,7 @@
     "./waf": "./src/waf.js",
     "./crs": "./src/crs-engine.js",
     "./crs/edge": "./src/crs-edge.js",
+    "./crs/feature": "./src/crs-feature-engine.js",
     "./wasm/pcre2": "./scr/seclang/vendor/pcre2.wasm",
     "./wasm/libinjection": "./scr/seclang/vendor/libinjection.wasm",
     "./crs/node": "./src/crs-node.js",
