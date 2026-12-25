@@ -103,12 +103,21 @@ function validL2Report(payload, currentMs) {
   return { accepted: true, suggestion };
 }
 
-/** Shared signed /WAF protocol. Platform code supplies only the L1 firewall provider. */
-export function createWafApiHandler({ secret, getFirewall, now = Date.now } = {}) {
+/** Shared signed /WAF protocol. Platform code supplies only runtime credentials and L1 firewall access. */
+export function createWafApiHandler({ secret, secretProvider, getFirewall, now = Date.now } = {}) {
+  if (secret !== undefined && typeof secret !== "string") throw new TypeError("secret must be a string");
+  if (secretProvider !== undefined && typeof secretProvider !== "function")
+    throw new TypeError("secretProvider must be a function");
+  if (secret === undefined && typeof secretProvider !== "function")
+    throw new TypeError("secret or secretProvider is required");
   let policyVersion = 0;
-  return async function handle(request) {
+  return async function handle(request, context = {}) {
     if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
-    if (typeof secret !== "string" || secret.length < 32) return json({ error: "webhook_unavailable" }, 503);
+    let activeSecret;
+    try { activeSecret = secretProvider ? secretProvider(context) : secret; }
+    catch { return json({ error: "webhook_unavailable" }, 503); }
+    if (typeof activeSecret !== "string" || activeSecret.length < 32 || activeSecret.length > 8192)
+      return json({ error: "webhook_unavailable" }, 503);
     if (!(request.headers.get("content-type") || "").toLowerCase().startsWith("application/json")) {
       return json({ error: "unsupported_media_type" }, 415);
     }
@@ -128,7 +137,7 @@ export function createWafApiHandler({ secret, getFirewall, now = Date.now } = {}
     if (raw === null) return json({ error: "payload_too_large" }, 413);
 
     let expected;
-    try { expected = await signed(secret, timestamp, raw); }
+    try { expected = await signed(activeSecret, timestamp, raw); }
     catch { return json({ error: "webhook_unavailable" }, 503); }
     if (!constantTimeEqual(expected, signatureHeader.slice(7).toLowerCase())) return json({ error: "unauthorized" }, 401);
 
@@ -162,7 +171,7 @@ export function createWafApiHandler({ secret, getFirewall, now = Date.now } = {}
 
     try {
       if (typeof getFirewall !== "function") return json({ error: "firewall_unavailable" }, 503);
-      const firewall = getFirewall();
+      const firewall = getFirewall(context);
       if (payload.action === "apply" && typeof payload.ip === "string") {
         const ttlSeconds = payload.ttlSeconds ?? firewall.ttlSeconds;
         if (!Number.isInteger(ttlSeconds) || ttlSeconds < 1 || ttlSeconds > firewall.ttlSeconds) return json({ error: "invalid_ttl" }, 400);
