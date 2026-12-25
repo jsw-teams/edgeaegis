@@ -678,6 +678,8 @@ export function createShield(config = {}, runtime = {}) {
 
       // 6. WAF 检测。完整 CRS 不受限流白名单或挑战通过影响。
       let bodyBytes;
+      const keepBodyForResponseInspection = !skipWaf && waf.enabled &&
+        wafInspector?.stats?.responseRequiresRequestBody === true;
       // Neither review nor observation applies to uninspected routes, exemptions or preflight.
       const adaptiveEligible = (adaptive || reviewed) && route.adaptiveId && wafInspector && !skipWaf && waf.mode === "block" &&
         (!request.body || waf.inspectBody) &&
@@ -887,7 +889,7 @@ export function createShield(config = {}, runtime = {}) {
         const fnName = route.target.slice("function:".length);
         const fn = Object.hasOwn(functions, fnName) ? functions[fnName] : undefined;
         if (typeof fn !== "function") return makeErrorResponse(request, 500, "function_not_found");
-        const functionRequest = bodyBytes === undefined ? request : new Request(request, { body: bodyBytes });
+        let functionRequest = bodyBytes === undefined ? request : new Request(request, { body: bodyBytes });
         const functionContext = createFunctionContext(route, {
           env: ctx.env,
           executionContext: ctx.ctx,
@@ -913,11 +915,22 @@ export function createShield(config = {}, runtime = {}) {
           const finishedAt = globalThis.performance?.now?.() ?? Date.now();
           recordFunctionRuntime(finishedAt - startedAt, functionFailed);
         }
+        functionRequest = undefined;
+        if (!keepBodyForResponseInspection) {
+          bodyBytes = undefined;
+          releaseBodyReservation();
+          releaseBodyReservation = NOOP;
+        }
         return finalizeResponse(request, res, { clientIp, path: url.pathname, skipWaf, requestContext, riskMeta, adaptiveRouteId, runtimeContext: ctx });
       }
 
       stats.proxied += 1;
       const proxiedRes = await proxy(request, url, route, bodyBytes);
+      if (!keepBodyForResponseInspection) {
+        bodyBytes = undefined;
+        releaseBodyReservation();
+        releaseBodyReservation = NOOP;
+      }
       return finalizeResponse(request, proxiedRes, { clientIp, path: url.pathname, skipWaf, requestContext, riskMeta, adaptiveRouteId, runtimeContext: ctx });
     } catch (error) {
       let path = "/";
@@ -955,6 +968,7 @@ export function createShield(config = {}, runtime = {}) {
       challenge: challengeEngine.getStats(),
       virtualPatches: virtualPatchEngine.getStats(),
       sharedIntel: sharedIntel.getStats(),
+      proxy: proxy.getStats?.() || {},
       firewallModules: firewallRegistry.getStatus?.() || {},
     }),
     getAdaptiveReport: () => adaptive?.evaluate?.() ?? [],

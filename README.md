@@ -45,6 +45,8 @@ EdgeAegis is a zero-runtime-dependency Fetch API firewall and reverse proxy for 
 
 6. **Self-Developed SecLang Engine Optimization (`scr/seclang/`, `tools/build-esa.mjs`)**
    - Preserves full SecLang semantics (chain, TX, variable sets, transformations, anomaly scoring, exclusions, request/response phases).
+   - Streams uploads into bounded buffers for complete CRS inspection. When response rules do not reference the request body, the shared buffer reservation and large-upload slot are released as soon as the business handler or proxy finishes with the upload; custom response rules that use it retain it through response inspection.
+   - The reverse proxy keeps at most 128 explicitly public, small text/JSON GET responses in a 256 KiB per-isolate cache (8 KiB per entry, 30-second maximum age). Requests with credentials, cookies, `Vary`, or conditional headers bypass it. Cache hits still pass through full CRS request and response inspection. This can reduce billable origin fetches, not platform ingress-request charges.
    - Eliminates unnecessary header stringification in `src/shield.js` when custom CRS rules do not target `headers`.
    - Reports exact ESA bundle size, WASM module sizes, and 4 MB soft / 5 MB hard headroom in `tools/build-esa.mjs`.
 

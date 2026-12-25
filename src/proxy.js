@@ -12,6 +12,10 @@ const HOP_BY_HOP = new Set([
   "host",
 ]);
 const IDEMPOTENT_METHODS = new Set(["GET", "HEAD", "OPTIONS", "PUT", "DELETE"]);
+const CACHE_MAX_ENTRIES = 128;
+const CACHE_MAX_BYTES = 256 * 1024;
+const CACHE_MAX_ENTRY_BYTES = 8 * 1024;
+const CACHE_MAX_AGE_MS = 30_000;
 
 function connectionTokens(headers) {
   return new Set((headers.get("connection") || "")
@@ -98,6 +102,63 @@ function responseHeaders(source, route) {
   }
   for (const [name, value] of Object.entries(route.proxy.responseHeaders)) headers.set(name, value);
   return headers;
+}
+
+function publicCacheRequest(request) {
+  const directives = request.headers.get("cache-control") || "";
+  return request.method === "GET" && !request.body && !request.headers.has("authorization") &&
+    !request.headers.has("cookie") && !request.headers.has("range") &&
+    !request.headers.has("if-none-match") && !request.headers.has("if-modified-since") &&
+    !/(?:^|,)\s*(?:no-cache|no-store)\b/i.test(directives) &&
+    !/(?:^|,)\s*max-age\s*=\s*0\b/i.test(directives) &&
+    !/\bno-cache\b/i.test(request.headers.get("pragma") || "");
+}
+
+function publicCacheLifetime(request, response) {
+  if (request.method !== "GET" || request.body || request.headers.has("authorization") ||
+      request.headers.has("cookie") || request.headers.has("range") ||
+      request.headers.has("if-none-match") || request.headers.has("if-modified-since") ||
+      /(?:^|,)\s*(?:no-cache|no-store)\b/i.test(request.headers.get("cache-control") || "") ||
+      response.status !== 200 || response.headers.has("set-cookie") || response.headers.has("vary")) return 0;
+  const type = (response.headers.get("content-type") || "").toLowerCase();
+  if (!(type.startsWith("text/") || /(?:^|\s|;)application\/(?:[a-z0-9.+-]+\+)?json\b/.test(type))) return 0;
+  const directives = (response.headers.get("cache-control") || "").toLowerCase();
+  if (!/(?:^|,)\s*public\b/.test(directives) || /(?:^|,)\s*(?:private|no-store|no-cache)\b/.test(directives)) return 0;
+  const sharedAge = /(?:^|,)\s*s-maxage\s*=\s*"?(\d+)"?/.exec(directives)?.[1];
+  const maxAge = /(?:^|,)\s*max-age\s*=\s*"?(\d+)"?/.exec(directives)?.[1];
+  const seconds = Number(sharedAge ?? maxAge);
+  if (!Number.isSafeInteger(seconds) || seconds < 1) return 0;
+  const age = Number(response.headers.get("age") || 0);
+  const remainingMs = seconds * 1000 - (Number.isSafeInteger(age) && age > 0 ? age * 1000 : 0);
+  return remainingMs > 0 ? Math.min(CACHE_MAX_AGE_MS, remainingMs) : 0;
+}
+
+async function readCacheCandidate(body) {
+  if (!body) return new Uint8Array();
+  const reader = body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > CACHE_MAX_ENTRY_BYTES) {
+        await reader.cancel().catch(() => {});
+        return undefined;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try { reader.releaseLock(); } catch { /* already released */ }
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
 }
 
 function readBoundedWithTimeout(body, maxBytes, timeoutMs, controller, tooLargeName = "ResponseTooLargeError") {
@@ -288,6 +349,10 @@ export function createProxyHandler({
 } = {}) {
   const breakers = new Map();
   const cursors = new WeakMap();
+  const routeCacheIds = new WeakMap();
+  const responseCache = new Map();
+  const cacheStats = { lookups: 0, hits: 0, stores: 0, bytes: 0 };
+  let nextRouteCacheId = 0;
   const failureStatusSet = new Set(failureStatuses);
 
   function getBreaker(origin) {
@@ -299,7 +364,73 @@ export function createProxyHandler({
     return breaker;
   }
 
-  return async function forwardRequest(request, url, route, bodyBytes, { clientIp = "" } = {}) {
+  function cacheKey(route, targetUrl) {
+    let id = routeCacheIds.get(route);
+    if (id === undefined) {
+      id = ++nextRouteCacheId;
+      routeCacheIds.set(route, id);
+    }
+    return `${id}\0${targetUrl}`;
+  }
+
+  function removeCacheEntry(key, entry) {
+    responseCache.delete(key);
+    cacheStats.bytes -= entry.bytes.byteLength;
+  }
+
+  function pruneExpiredCache(now) {
+    for (const [key, entry] of responseCache) {
+      if (entry.expiresAt <= now) removeCacheEntry(key, entry);
+    }
+  }
+
+  function getCachedResponse(key, now) {
+    const entry = responseCache.get(key);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= now) {
+      removeCacheEntry(key, entry);
+      return undefined;
+    }
+    responseCache.delete(key);
+    responseCache.set(key, entry);
+    const headers = new Headers(entry.headers);
+    const initialAge = Number(headers.get("age") || 0);
+    headers.set("age", String((Number.isSafeInteger(initialAge) && initialAge > 0 ? initialAge : 0) +
+      Math.floor((now - entry.storedAt) / 1000)));
+    return new Response(entry.bytes, { status: 200, headers });
+  }
+
+  async function storeCacheResponse(request, key, response) {
+    const lifetime = publicCacheLifetime(request, response);
+    if (!lifetime) return response;
+    const length = Number(response.headers.get("content-length"));
+    if (Number.isFinite(length) && length > CACHE_MAX_ENTRY_BYTES) return response;
+    let bytes;
+    try { bytes = await readCacheCandidate(response.clone().body); }
+    catch { return response; }
+    if (!bytes || bytes.byteLength > CACHE_MAX_ENTRY_BYTES || bytes.byteLength > CACHE_MAX_BYTES) return response;
+
+    const now = Date.now();
+    pruneExpiredCache(now);
+    const previous = responseCache.get(key);
+    if (previous) removeCacheEntry(key, previous);
+    while (responseCache.size >= CACHE_MAX_ENTRIES || cacheStats.bytes + bytes.byteLength > CACHE_MAX_BYTES) {
+      const oldestKey = responseCache.keys().next().value;
+      if (oldestKey === undefined) return response;
+      removeCacheEntry(oldestKey, responseCache.get(oldestKey));
+    }
+    responseCache.set(key, {
+      bytes,
+      headers: [...response.headers],
+      storedAt: now,
+      expiresAt: now + lifetime,
+    });
+    cacheStats.bytes += bytes.byteLength;
+    cacheStats.stores += 1;
+    return response;
+  }
+
+  const forwardRequest = async function forwardRequest(request, url, route, bodyBytes, { clientIp = "" } = {}) {
     const rawTargets = [route.target, ...(route.upstreams || [])];
     const targets = rawTargets.map((raw) => new URL(raw));
     const first = cursors.get(route) ?? 0;
@@ -314,23 +445,30 @@ export function createProxyHandler({
     let attempted = 0;
     let lastError;
     let hadCandidate = false;
+    const cacheableRequest = publicCacheRequest(request);
+    if (cacheableRequest) cacheStats.lookups += 1;
 
     for (const index of order) {
       if (attempted >= maxTries) break;
       const targetBase = targets[index];
+      let targetUrl;
+      try {
+        targetUrl = targetUrlFor(targetBase, url, route);
+      } catch {
+        return Response.json({ error: "invalid_upstream_url" }, { status: 400, headers: { "cache-control": "no-store" } });
+      }
+      if (cacheableRequest) {
+        const cached = getCachedResponse(cacheKey(route, targetUrl.toString()), Date.now());
+        if (cached) {
+          cacheStats.hits += 1;
+          return cached;
+        }
+      }
       const breaker = getBreaker(targetBase.origin);
       const admission = breaker.acquire();
       if (!admission.allowed) continue;
       hadCandidate = true;
       attempted++;
-
-      let targetUrl;
-      try {
-        targetUrl = targetUrlFor(targetBase, url, route);
-      } catch {
-        breaker.recordFailure(Date.now(), admission.probe);
-        return Response.json({ error: "invalid_upstream_url" }, { status: 400, headers: { "cache-control": "no-store" } });
-      }
 
       const websocketUpgrade = isWebSocketUpgrade(request);
       const headers = makeRequestHeaders(request, url, route, clientIp, websocketUpgrade);
@@ -459,11 +597,13 @@ export function createProxyHandler({
           clearTimeout(connectTimer);
           request.signal?.removeEventListener("abort", abortFromRequest);
         }
-        return new Response(responseBody, {
+        const response = new Response(responseBody, {
           status: upstreamRes.status,
           statusText: upstreamRes.statusText,
           headers: responseHeaders(upstreamRes.headers, route),
         });
+        if (!cacheableRequest) return response;
+        return await storeCacheResponse(request, cacheKey(route, targetUrl.toString()), response);
       } catch (error) {
         clearTimeout(connectTimer);
         request.signal?.removeEventListener("abort", abortFromRequest);
@@ -492,4 +632,16 @@ export function createProxyHandler({
       message: isTimeout ? "Upstream request timed out" : "Failed to reach upstream",
     }, { status: isTimeout ? 504 : 502, headers: { "cache-control": "no-store" } });
   };
+  forwardRequest.getStats = () => ({
+    responseCache: {
+      lookups: cacheStats.lookups,
+      hits: cacheStats.hits,
+      misses: cacheStats.lookups - cacheStats.hits,
+      stores: cacheStats.stores,
+      entries: responseCache.size,
+      bytes: cacheStats.bytes,
+      maxBytes: CACHE_MAX_BYTES,
+    },
+  });
+  return forwardRequest;
 }
