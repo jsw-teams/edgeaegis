@@ -216,7 +216,7 @@ export function createRequestFeatureScannerForRequest(request, options = {}) {
   if (request.headers.has("cookie") || request.headers.has("authorization")) scanner.addFamily?.("session");
   const contentType = (request.headers.get("content-type") || "").toLowerCase();
   const contentEncoding = (request.headers.get("content-encoding") || "identity").toLowerCase();
-  if (/^(?:application\/(?:octet-stream|pdf|zip|gzip|x-gzip|wasm)|image\/|video\/|audio\/)/.test(contentType))
+  if (/^(?:application\/(?:octet-stream|pdf|zip|gzip|x-gzip|wasm|dns-message|x-dns-message)|image\/|video\/|audio\/)/.test(contentType))
     scanner.addFamily?.("binary-content");
   if (contentEncoding && contentEncoding !== "identity") scanner.addFamily?.("encoded-content");
   return scanner;
