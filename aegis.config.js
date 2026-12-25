@@ -99,7 +99,7 @@ export default {
     acceptPolicies: true
   },
 
-  // 所有生产适配器都必须加载完整 SecLang/OWASP CRS 检查器。
+  // 云端共享轻量特征检查；本地/Node 可使用完整 SecLang/OWASP CRS 检查器。
   waf: {
     enabled: true,
     mode: "block",                   // "block"（拦截并返回403）| "monitor"（仅记录放行）

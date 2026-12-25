@@ -1,5 +1,5 @@
 import { createInjectionDetectorsSync } from "../scr/seclang/libinjection.js";
-import { requestFeatureFamilies } from "./request-features.js";
+import { createRequestFeatureScannerForRequest, requestFeatureFamilies } from "./request-features.js";
 
 /**
  * Shared edge WAF profile: run bounded feature extraction first, then block only
@@ -12,6 +12,7 @@ export function createCrsFeatureInspector({ injectionModule } = {}) {
     throw new TypeError("The edge CRS feature inspector requires a compiled libinjection module");
 
   let detectors;
+  const requestScanners = new WeakMap();
   const encoder = new TextEncoder();
   const injection = (text, { sqli = true, xss = true } = {}) => {
     detectors ??= createInjectionDetectorsSync(injectionModule);
@@ -32,6 +33,16 @@ export function createCrsFeatureInspector({ injectionModule } = {}) {
     };
   };
 
+  function createRequestScanner(request, { stopOnHit = false } = {}) {
+    if (!(request instanceof Request)) throw new TypeError("CRS feature inspection requires a Request");
+    const scanner = createRequestFeatureScannerForRequest(request, {
+      inspectInjectionText: injection,
+      stopOnHit,
+    });
+    requestScanners.set(request, scanner);
+    return scanner;
+  }
+
   return Object.freeze({
     stats: Object.freeze({
       responseRequiresRequestBody: false,
@@ -39,14 +50,22 @@ export function createCrsFeatureInspector({ injectionModule } = {}) {
     }),
     inspectHeaders({ request }) {
       if (!(request instanceof Request)) throw new TypeError("CRS feature inspection requires a Request");
-      return toHit(requestFeatureFamilies(request, undefined, injection, true));
+      const scanner = requestScanners.get(request) || createRequestScanner(request, { stopOnHit: true });
+      return toHit(scanner.snapshot());
     },
     inspect({ request, bodyBytes, bodyText, featureProfile }) {
       if (!(request instanceof Request)) throw new TypeError("CRS feature inspection requires a Request");
       if (featureProfile && Array.isArray(featureProfile.hits)) return toHit(featureProfile);
       const bytes = bodyBytes ?? (typeof bodyText === "string" && bodyText ? encoder.encode(bodyText) : undefined);
+      const scanner = requestScanners.get(request);
+      if (scanner) {
+        requestScanners.delete(request);
+        if (bytes?.byteLength) scanner.write(bytes);
+        return toHit(scanner.finish());
+      }
       return toHit(requestFeatureFamilies(request, bytes, injection, true));
     },
+    createRequestScanner,
     inspectInjectionText: injection,
     async inspectResponse() {
       return null;

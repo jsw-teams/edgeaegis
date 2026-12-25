@@ -1105,16 +1105,20 @@ export function createShield(config = {}, runtime = {}) {
       if (!skipWaf && waf.enabled) {
         let bodyText = "";
         let featureProfile;
+        let featureScanner;
         const hasBody = request.method !== "GET" && request.method !== "HEAD";
         const inspectRequestBody = hasBody && waf.inspectBody;
         // Check URI and headers before consuming an upload stream. A confirmed
         // high-confidence signal can terminate a malicious upload without
         // allocating its body; remaining content uses the bounded feature path.
-        let hit = measureWafSync(() => wafInspector?.inspectHeaders?.({
-          request,
-          clientIp,
-          inspectBody: waf.inspectBody,
-        }) ?? null);
+        let hit = measureWafSync(() => {
+          featureScanner = wafInspector?.createRequestScanner?.(request, { stopOnHit: waf.mode === "block" });
+          return wafInspector?.inspectHeaders?.({
+            request,
+            clientIp,
+            inspectBody: waf.inspectBody,
+          }) ?? null;
+        });
         if (!hit && inspectRequestBody) {
           const lightInspectionLimit = wafInspector ? routeMaxBodyBytes : Math.min(routeMaxBodyBytes, waf.maxInspectBodyBytes);
           const declaredLength = Number(request.headers.get("content-length"));
@@ -1129,7 +1133,7 @@ export function createShield(config = {}, runtime = {}) {
             ((declaredKnown && declaredLength > STREAM_INSPECTION_THRESHOLD_BYTES) ||
               (!declaredKnown && (routeMaxBodyBytes > STREAM_INSPECTION_THRESHOLD_BYTES || contentType.startsWith("multipart/")))));
           if (streamBody) {
-            const scanner = createRequestFeatureScannerForRequest(request, {
+            const scanner = featureScanner || createRequestFeatureScannerForRequest(request, {
               inspectInjectionText: (text) => wafInspector.inspectInjectionText?.(text),
               stopOnHit: waf.mode === "block",
             });
@@ -1148,17 +1152,16 @@ export function createShield(config = {}, runtime = {}) {
             }
             bodyBytes = buffered.bytes;
             releaseBodyReservation = buffered.release;
+            if (featureScanner && bodyBytes.byteLength) featureScanner.write(bodyBytes);
             if (!wafInspector) bodyText = UTF8_DECODER.decode(bodyBytes);
           }
         }
 
         if (wafInspector) {
-          featureProfile ||= measureWafSync(() => requestFeatureFamilies(
-            request,
-            bodyBytes,
-            (text) => wafInspector.inspectInjectionText?.(text),
-            waf.mode === "block",
-          ));
+          featureProfile ||= measureWafSync(() => featureScanner
+            ? (streamInspection ? featureScanner.snapshot() : featureScanner.finish())
+            : requestFeatureFamilies(request, bodyBytes,
+              (text) => wafInspector.inspectInjectionText?.(text), waf.mode === "block"));
           stats.featureProfileRequests += 1;
           stats.crsPartialRequests += 1;
           stats.featureDetectorFailures += featureProfile.detectorFailures;

@@ -2,7 +2,7 @@
 
 [English README](../README.md) | [简体中文 README](../README.zh-CN.md)
 
-All EdgeAegis production adapters run the complete native SecLang/OWASP CRS engine with PCRE2 and libinjection WebAssembly modules. Runtime third-party dependencies are forbidden (`npm run audit:runtime`).
+Cloudflare, ESA, EdgeOne, Vercel, and Netlify share the bounded feature-selected CRS edge profile. It uses precise partial matches and libinjection for selected SQLi/XSS candidates instead of loading or traversing the complete CRS rule graph per request. The complete native SecLang/OWASP CRS engine remains available to local and Node.js tooling. Runtime third-party dependencies are forbidden (`npm run audit:runtime`).
 
 ## Requirements
 

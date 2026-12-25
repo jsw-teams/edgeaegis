@@ -36,6 +36,16 @@ const request = (url, body) => new Request(url, {
 
 assert.equal(inspector.inspect({ request: request("https://example.test/health") }), null,
   "ordinary request headers and URI must not create a blocking feature hit");
+const benignStructured = JSON.stringify({ note: "SQL UNION SELECT are terms in the training manual." });
+assert.equal(inspector.inspect({
+  request: request("https://example.test/api", benignStructured),
+  bodyBytes: new TextEncoder().encode(benignStructured),
+}), null, "small structured business content must not run or trigger full CRS semantics");
+const headerSqli = new Request("https://example.test/api", {
+  headers: { "x-query": "1 UNION SELECT password FROM users" },
+});
+assert.equal(inspector.inspect({ request: headerSqli })?.rule?.crsRuleId, "942100",
+  "a precise SQLi feature in a request header must map to the verified CRS detector rule");
 assert.equal(inspector.inspect({ request: request("https://example.test/?q=%27%20OR%201%3D1--") })?.rule?.id,
   "stream-libinjection-sqli", "encoded SQLi must reach the CRS libinjection detector");
 const unionSqli = inspector.inspect({ request: request("https://example.test/?q=1%20UNION%20SELECT%20password%20FROM%20users") });

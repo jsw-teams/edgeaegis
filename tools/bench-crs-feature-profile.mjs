@@ -28,7 +28,8 @@ function measure(name, iterations, createCase) {
   for (let i = 0; i < iterations; i++) {
     const { request, bodyBytes } = createCase();
     const start = performance.now();
-    inspector.inspect({ request, bodyBytes });
+    const headerHit = inspector.inspectHeaders({ request });
+    if (!headerHit) inspector.inspect({ request, bodyBytes });
     samples.push(performance.now() - start);
   }
   const cpu = process.cpuUsage(cpuStart);
