@@ -1,6 +1,6 @@
 # EdgeAegis 配置与首次运行
 
-本教程介绍统一的完整 OWASP CRS 防火墙、跨平台反向代理和 L2 自适应学习设置。生产适配器都运行完整 CRS；函数、边缘运行时和 Node 云函数由同一套共享防护管道执行。
+本教程介绍统一的轻量 CRS 特征防火墙、跨平台反向代理和 L2 自适应学习设置。云平台适配器使用同一套特征选取内核；本地和 Node 工具保留完整 SecLang/CRS 引擎。
 
 ## 第一步：理解 EdgeAegis 的工作原理
 
@@ -13,9 +13,9 @@
   [ EdgeAegis 共享防火墙 ]
     1. 并发背压、Host 和请求大小边界检查
     2. IP/CIDR 与令牌桶限流
-    3. 完整 SecLang / OWASP CRS 请求检查
+    3. CRS 特征候选提取与高置信请求检查
     4. 回源或业务函数处理
-    5. 完整 CRS 响应检查及安全响应头
+    5. 安全响应头
         │  正常流量放行
         ▼
   你的源站服务器 / API / 内置业务函数
@@ -111,11 +111,11 @@ proxy: {
 }
 ```
 
-`adaptiveProtection` 默认自动按 60 分钟建立每路由基线，计算请求速率中位数/MAD 异常阈值，并按成功客户端速率 P95 生成令牌桶；路由 ID 自动生成，无需手工添加或切换模式。训练达到默认的 10 分钟、100 个正常请求和 10 个客户端后，L0 自动执行学习出的限流，且完整 CRS 仍先运行。经配置的上游 WAF API 接收聚合报告并可返回有界、短期的 L0 策略；所有部署共用同一算法和执行路径。完整算法、策略字段及反代映射见 [自适应防护说明](ADAPTIVE-PROTECTION.md)。
+`adaptiveProtection` 默认自动按 60 分钟建立每路由基线，计算请求速率中位数/MAD 异常阈值，并按成功客户端速率 P95 生成令牌桶；路由 ID 自动生成，无需手工添加或切换模式。训练达到默认的 10 分钟、100 个正常请求和 10 个客户端后，L0 自动执行学习出的限流，且已确认的本地特征检查先运行。经配置的上游 WAF API 接收聚合报告并可返回有界、短期的 L0 策略；所有部署共用同一算法和执行路径。完整算法、策略字段及反代映射见 [自适应防护说明](ADAPTIVE-PROTECTION.md)。
 
-Cloudflare Free 的适配器保留完整 CRS 规则和请求/响应检查，不用更小的请求体上限代替性能优化。10 ms CPU 限制需要通过完整检查路径的性能优化和 Worker CPU profile 实测确认。
+云端适配器不会在 isolate 中加载整张 CRS 规则图。URI 与请求头做低成本筛选；SQLi/XSS 候选再交给 libinjection 深检。正文按流读取，深检最多 64 Ki 字符，轻量签名最多 128 KiB，超出预算的数据继续进入业务函数；二进制或编码正文跳过文本扫描。这个档位是部分 CRS 覆盖，不是完整 CRS 规则或响应阶段检查。平台 CPU 必须在目标运行时压测确认，不能用本地 Node/Windows 结果替代。
 
-## 第五步：运行平台完整 CRS 适配器
+## 第五步：运行平台共享特征适配器
 
 在 `aegis.config.js` 的 `waf` 中配置：
 
@@ -128,7 +128,7 @@ waf: {
 }
 ```
 
-使用 `npm run build:cloudflare`、`npm run build:netlify`、`npm run build:vercel`、`npm run build:esa` 或 `npm run build:edgeone` 生成对应平台入口。EdgeAegis 的生产适配器都加载完整 CRS；手动更新规则使用 `npm run rules:sync`。
+使用 `npm run build:cloudflare`、`npm run build:netlify`、`npm run build:vercel`、`npm run build:esa` 或 `npm run build:edgeone` 生成对应平台入口。各云平台入口加载同一个特征引擎；完整 CRS 更新仍通过 `npm run rules:sync` 验证，特征检查会核实 942100 和 941100 的 libinjection 定义。
 
 ## 第六步：添加自己的同运行时业务函数
 
@@ -149,7 +149,7 @@ waf: {
 
 ```bash
 npm run doctor   # 校验配置是否合法
-npm test         # 审计运行时依赖、构建 CRS 规则包并校验完整规则库
+npm test         # 审计依赖、校验完整规则包并验证轻量 CRS 特征引擎
 npm run bench    # 实测 10,000 次请求的 CPU 耗时与内存占用
 npm run build:crs:cloudflare # 检查完整 CRS Worker bundle
 ```

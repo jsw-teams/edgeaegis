@@ -86,6 +86,12 @@ const ok = (response) => assert.equal(response.status, 202);
   }]);
   assert.equal(firewallCalls, 0);
 
+  const featureReport = await handle(signedRequest(report({
+    confirmedRuleIds: ["stream-libinjection-sqli", "stream-libinjection-xss"],
+  })));
+  assert.equal(featureReport.status, 202,
+    "high-confidence streaming feature IDs must stay correlated through the L2 report API");
+
   const unsafe = await handle(signedRequest(report({ anomalyDetected: true })));
   assert.equal(unsafe.status, 400);
   assert.equal((await unsafe.json()).error, "invalid_l2_policy");

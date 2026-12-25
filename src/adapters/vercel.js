@@ -5,8 +5,8 @@ import config from "../../aegis.config.js";
 
 const entry = createUnifiedEntry({
   loadCrsInspector: async () => {
-    const { createCrsWafFromFiles } = await import("../crs-node.js");
-    return createCrsWafFromFiles(config.waf?.crs || {});
+    const { createEdgeCrsInspector } = await import("../crs-edge.js");
+    return createEdgeCrsInspector(config);
   },
   onModuleFailure: (name, error) => {
     console.error("edgeaegis_module_unavailable", name, error instanceof Error ? error.name : "UnknownError");

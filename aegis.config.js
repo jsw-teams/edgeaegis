@@ -22,7 +22,8 @@ export default {
     maxUrlLength: 2048,              // URL 最大长度
     maxHeadersCount: 64,             // 标准化后的请求头名称数量上限
     maxConcurrentRequests: 128,      // 单实例正在执行的请求上限
-    maxQueuedRequests: 128,          // bounded short-burst queue shared by every adapter
+    maxQueuedRequests: 128,          // bounded shared queue split into three fair lanes
+    maxQueuedPerClient: 16,          // prevent one trusted source from occupying the whole queue
     maxQueueWaitMs: 25,               // keep burst smoothing below one request timeout window
     upstreamTimeoutMs: 10000         // 上游回源超时 10 秒
   },

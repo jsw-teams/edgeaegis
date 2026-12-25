@@ -61,7 +61,7 @@ test("MAD baseline waits for training, derives a client P95 bucket, and expires 
   assert.deepEqual(engine.check({ routeId: "api", clientIp: "192.0.2.30" }), { allowed: true });
 });
 
-test("only validated native CRS rule IDs contribute confirmed attack signals", () => {
+test("only validated CRS and edge feature signal IDs contribute confirmed attack signals", () => {
   let now = START;
   const engine = createAdaptiveProtection(options(() => now));
   accepted(engine, "api", "192.0.2.10", 2);
@@ -74,13 +74,14 @@ test("only validated native CRS rule IDs contribute confirmed attack signals", (
   engine.observe({ routeId: "api", outcome: "confirmed", ruleId: "seclang-932100" });
   engine.observe({ routeId: "api", outcome: "confirmed", ruleId: "seclang-932100" });
   engine.observe({ routeId: "api", outcome: "confirmed", ruleId: "seclang-941100" });
+  engine.observe({ routeId: "api", outcome: "confirmed", ruleId: "edge-partial-lfi-path" });
   engine.observe({ routeId: "api", outcome: "confirmed", ruleId: "not-a-crs-rule" });
   engine.observe({ routeId: "bad/id", outcome: "confirmed", ruleId: "seclang-932100" });
 
   const [report] = engine.evaluate("api");
   assert.equal(report.anomalyDetected, true);
-  assert.equal(report.confirmedWindow, 3);
-  assert.deepEqual(report.confirmedRuleIds, ["seclang-932100", "seclang-941100"]);
+  assert.equal(report.confirmedWindow, 4);
+  assert.deepEqual(report.confirmedRuleIds, ["seclang-932100", "edge-partial-lfi-path", "seclang-941100"]);
   assert.equal(report.training.acceptedRequests, 8);
   assert.equal(JSON.stringify(report).includes("192.0.2."), false);
 });

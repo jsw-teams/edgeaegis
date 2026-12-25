@@ -15,7 +15,7 @@ import { createModuleRegistry } from "./module-registry.js";
 function unavailableRateLimiter() {
   return Object.freeze({
     // A missing optional limiter must not take an otherwise healthy route down.
-    // The complete request/response WAF remains mandatory and still runs.
+    // The shared request feature inspector remains mandatory and still runs.
     check() { return { allowed: true, reason: "rate_limit_module_unavailable" }; },
     recordAttack() {},
     get trackedCount() { return 0; },
@@ -60,7 +60,7 @@ function unavailableSharedIntel() {
   });
 }
 
-function unavailableWaf(config, hasFullCrs) {
+function unavailableWaf(config, hasCrsInspector) {
   return Object.freeze({
     enabled: true,
     mode: config.waf?.mode === "observe" ? "observe" : "block",
@@ -69,7 +69,7 @@ function unavailableWaf(config, hasFullCrs) {
     maxInspectBodyBytes: config.waf?.maxInspectBodyBytes ?? 1024 * 1024,
     isAllowlisted() { return false; },
     inspect() {
-      return hasFullCrs ? undefined : {
+      return hasCrsInspector ? undefined : {
         rule: { id: "waf-module-unavailable", category: "internal", severity: "high" },
         status: 503,
         target: "request",
@@ -103,7 +103,7 @@ function unavailableUpstreamWafApi() {
 
 /** Firewall feature modules initialize independently and publish readiness without exposing errors. */
 export function createFirewallModules(config = {}, options = {}) {
-  const hasFullCrs = config.waf?.engine === "crs" && typeof options.wafInspector?.inspect === "function";
+  const hasCrsInspector = config.waf?.engine === "crs" && typeof options.wafInspector?.inspect === "function";
   const definitions = {
     l0: {
       critical: false,
@@ -119,19 +119,19 @@ export function createFirewallModules(config = {}, options = {}) {
       critical: config.waf?.engine === "crs",
       load: () => {
         if (config.waf?.engine === "crs" && config.waf.enabled === false)
-          throw new TypeError("complete CRS inspection cannot be disabled");
+          throw new TypeError("CRS feature inspection cannot be disabled");
         if (config.waf?.engine === "crs" && (!options.wafInspector || typeof options.wafInspector.inspect !== "function"))
-          throw new TypeError("complete CRS inspector unavailable");
+          throw new TypeError("CRS feature inspector unavailable");
         return options.wafInspector || null;
       },
       fallback: null,
     },
     waf: {
-      critical: !hasFullCrs && config.waf?.enabled !== false,
+      critical: !hasCrsInspector && config.waf?.enabled !== false,
       load: () => options.wafEngine || createWafEngine(config.waf?.engine === "crs"
         ? { ...(config.waf || {}), includeBuiltinRules: false }
         : config.waf || {}),
-      fallback: () => unavailableWaf(config, hasFullCrs),
+      fallback: () => unavailableWaf(config, hasCrsInspector),
     },
     routing: {
       critical: true,

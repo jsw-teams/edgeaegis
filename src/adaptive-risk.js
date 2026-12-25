@@ -518,7 +518,7 @@ export function createAdaptiveRisk(config = {}) {
     const identity = deriveClientIdentity(ip, meta, ipv6Prefix);
     const s = access(identity, now);
     s.challengePassedUntil = now + Math.max(10_000, Math.min(3_600_000, trustTtlMs));
-    // 挑战通过仅提供有限风险缓解，绝不清零攻击记录，也绝不跳过完整 CRS
+    // 挑战通过仅提供有限风险缓解，绝不清零攻击记录，也绝不跳过 CRS 特征检查
     s.score = Math.max(0, s.score * 0.6);
   }
 

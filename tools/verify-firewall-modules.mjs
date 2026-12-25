@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createShield } from "../src/shield.js";
 
-test("an unavailable optional L1 module stays isolated while complete CRS keeps running", async () => {
+test("an unavailable optional L1 module stays isolated while the CRS feature inspector keeps running", async () => {
   const failedModules = [];
   const inspected = [];
   const shield = createShield({

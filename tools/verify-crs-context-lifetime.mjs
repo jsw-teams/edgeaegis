@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createCrsWaf } from "../src/crs-engine.js";
+import { requestFeatureFamilies } from "../src/request-features.js";
 
 const root = resolve(fileURLToPath(new URL("../", import.meta.url)));
 const read = (path) => readFile(resolve(root, path));
@@ -63,6 +64,22 @@ assert.equal(fullCrs.inspect({
   inspectBody: true,
 }), null);
 assert.equal(await fullCrs.inspectResponse({ request: benign, response: new Response("ok") }), null);
+const selectedAttack = new Request("https://example.test/search?q=1%20UNION%20SELECT%20password%20FROM%20users");
+const selectedProfile = requestFeatureFamilies(
+  selectedAttack,
+  undefined,
+  (text) => fullCrs.inspectInjectionText(text),
+);
+assert.ok(selectedProfile.families.includes("sqli"), "SQLi indicators select the SQLi CRS family");
+assert.equal(fullCrs.inspectHeaders({ request: selectedAttack, clientIp: "192.0.2.4" }), null);
+const selectedHit = fullCrs.inspect({
+  request: selectedAttack,
+  clientIp: "192.0.2.4",
+  inspectBody: false,
+  ruleFamilies: selectedProfile.families,
+});
+assert.match(selectedHit?.rule?.id || "", /^seclang-(?:942|949)\d+$/,
+  "selected CRS families must preserve precise SQLi blocking");
 const attack = new Request("https://example.test/?q=%3Cscript%3Ealert(1)%3C/script%3E");
 const phase1Attack = fullCrs.inspectHeaders({ request: attack, clientIp: "192.0.2.4", inspectBody: false });
 assert.ok(phase1Attack || fullCrs.inspect({ request: attack, clientIp: "192.0.2.4", inspectBody: false }),

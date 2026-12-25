@@ -1,6 +1,6 @@
 {
   "name": "edgeaegis",
-  "version": "2026.12.55",
+  "version": "2026.12.56",
   "description": "Edge firewall and reverse proxy with the complete native SecLang and OWASP CRS engine.",
   "license": "Apache-2.0",
   "repository": {
@@ -45,6 +45,7 @@
     "tools/verify-security-mechanisms.mjs",
     "tools/verify-large-body-buffering.mjs",
     "tools/verify-crs-context-lifetime.mjs",
+    "tools/verify-crs-feature-profile.mjs",
     "tsconfig.json",
     "tsconfig.build.json",
     "functions",
@@ -64,6 +65,7 @@
     "tools/verify-adaptive-integration.mjs",
     "tools/verify-reviewed-protection.mjs",
     "tools/bench-defensive-baseline.mjs",
+    "tools/bench-crs-feature-profile.mjs",
     "tools/build-crs-prefilter-plans.mjs"
   ],
   "exports": {
@@ -115,6 +117,7 @@
     "build:esa": "node tools/build-esa.mjs",
     "doctor": "node src/cli.js doctor",
     "bench": "node src/cli.js bench",
+    "bench:crs-feature": "node --expose-gc tools/bench-crs-feature-profile.mjs",
     "build:crs": "node tools/clean-build.mjs && node ./node_modules/typescript/lib/tsc.js -p tsconfig.build.json && node tools/build-crs-bundle.mjs && node tools/build-crs-prefilter-plans.mjs && node ./node_modules/typescript/lib/tsc.js -p tsconfig.build.json && node tools/build-crs-prefilter-plans.mjs --check && node tools/copy-seclang-assets.mjs",
     "test:crs": "node tools/verify-full-crs.mjs",
     "test:security": "node tools/verify-security-mechanisms.mjs",
@@ -123,10 +126,11 @@
     "rules:sync": "npm run build:crs && node tools/sync-native-seclang.mjs && npm run build:crs",
     "cve:sync": "node tools/sync-cve-patches.mjs",
     "audit:runtime": "node tools/audit-runtime-dependencies.mjs",
-    "test": "npm run audit:runtime && npm run test:adaptive && npm run test:function-runtime && npm run test:encrypted-cache && npm run test:upstream-waf && npm run test:firewall-modules && npm run test:waf-api && npm run build:crs && npm run test:regex && npm run test:regex-alternatives && npm run test:base64 && npm run test:form && npm run test:ip-groups && npm run test:security && npm run test:body-stream && npm run test:crs && npm run test:crs-context",
+    "test": "npm run audit:runtime && npm run test:adaptive && npm run test:function-runtime && npm run test:encrypted-cache && npm run test:upstream-waf && npm run test:firewall-modules && npm run test:waf-api && npm run build:crs && npm run test:regex && npm run test:regex-alternatives && npm run test:base64 && npm run test:form && npm run test:ip-groups && npm run test:security && npm run test:body-stream && npm run test:crs && npm run test:crs-context && npm run test:crs-feature",
     "test:regex": "node tools/verify-regex-prefilter.mjs",
     "test:regex-alternatives": "node tools/verify-regex-alternatives.mjs",
     "test:crs-context": "node tools/verify-crs-context-lifetime.mjs",
+    "test:crs-feature": "node tools/verify-crs-feature-profile.mjs",
     "test:function-runtime": "node --test tools/verify-function-runtime.mjs",
     "test:upstream-waf": "node tools/verify-upstream-waf-api.mjs",
     "test:firewall-modules": "node --test tools/verify-firewall-modules.mjs",

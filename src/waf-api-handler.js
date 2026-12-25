@@ -65,7 +65,9 @@ function validL2Report(payload, currentMs) {
       typeof payload.evidenceId !== "string" || !EVIDENCE_ID.test(payload.evidenceId) ||
       payload.model !== "route-client-p95-mad-v1" || typeof payload.anomalyDetected !== "boolean" ||
       !Array.isArray(payload.confirmedRuleIds) || payload.confirmedRuleIds.length > 8 ||
-      payload.confirmedRuleIds.some((id) => typeof id !== "string" || !/^\d{1,12}$/.test(id))) {
+      payload.confirmedRuleIds.some((id) => typeof id !== "string" ||
+        (!/^\d{1,12}$/.test(id) && !/^stream-libinjection-(?:sqli|xss)$/.test(id) &&
+          !/^edge-partial-(?:protocol-nul|lfi-path|restricted-file|sensitive-file|rce-command|ssrf-metadata|ssrf-loopback|php-wrapper|java-jndi|node-exec)$/.test(id)))) {
     return { error: "invalid_l2_report" };
   }
 

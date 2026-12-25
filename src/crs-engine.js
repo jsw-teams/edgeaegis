@@ -7,6 +7,7 @@ import { findLastCrsSetupInsertionIndex } from "./crs-ast.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+const NON_BYTE_CHARACTER = /[^\x00-\xff]/;
 const BINARY_RESPONSE_TYPE = /^(?:image|video|audio|font)\//i;
 const BINARY_APPLICATION_TYPES = new Set([
   "application/octet-stream", "application/pdf", "application/zip", "application/gzip",
@@ -150,6 +151,36 @@ function ruleHit(result, target) {
     status: result.status,
     matched: result.matched,
   };
+}
+
+function crsRuleFamily(ruleId) {
+  const prefix = String(ruleId).slice(0, 3);
+  return ({
+    "911": "protocol",
+    "912": "protocol",
+    "913": "scanner",
+    "920": "protocol",
+    "921": "protocol",
+    "930": "lfi",
+    "931": "rfi",
+    "932": "rce",
+    "933": "php",
+    "934": "node",
+    "941": "xss",
+    "942": "sqli",
+    "943": "session",
+    "944": "java",
+    "949": "generic",
+  })[prefix];
+}
+
+function toByteString(value) {
+  if (!NON_BYTE_CHARACTER.test(value)) return value;
+  const bytes = encoder.encode(value);
+  let byteString = "";
+  for (let offset = 0; offset < bytes.length; offset += 8192)
+    byteString += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
+  return byteString;
 }
 
 async function readBoundedResponse(response, maxBytes, tryReserveBuffer, releaseBuffer, overflowPolicy) {
@@ -306,11 +337,12 @@ export async function createCrsWaf(
   };
   const program = compileSecLang(source, {
     strict: true,
-    // Keep the full rule graph compiled, but defer each PCRE2 pattern until its
-    // exact conservative prefilter says the request could match it. This keeps
-    // cold isolates from compiling hundreds of irrelevant patterns while every
-    // CRS rule remains eligible for execution on the request that needs it.
+    // Keep the verified CRS rule graph available, but defer PCRE2 and native
+    // prefilter construction until request features select and execute a rule.
+    // This preserves exact CRS matches without charging every cold isolate for
+    // patterns that never apply to its traffic.
     lazyRegex: true,
+    lazyFastRegex: true,
     files: bundle.files,
     ...(precompiledStatements ? { precompiledStatements } : {}),
     ...(requiredLiteralMatcherPlan ? { requiredLiteralMatcherPlan } : {}),
@@ -351,8 +383,9 @@ export async function createCrsWaf(
       if (!result.blocked) contexts.set(request, { input, transaction: result.transaction, requestPhase: 1 });
       return ruleHit(result, "request");
     },
-    inspect({ request, bodyBytes, bodyText, clientIp, inspectBody = true }) {
+    inspect({ request, bodyBytes, bodyText, clientIp, inspectBody = true, ruleFamilies }) {
       if (!(request instanceof Request)) throw new TypeError("CRS inspection requires a Request");
+      const selectedFamilies = Array.isArray(ruleFamilies) ? new Set(ruleFamilies) : undefined;
       const prior = contexts.get(request);
       const input = prior?.input ?? (() => {
         let headers = request.headers;
@@ -376,6 +409,12 @@ export async function createCrsWaf(
         ...(prior?.requestPhase === 1
           ? { phases: [2], transaction: prior.transaction }
           : {}),
+        ...(selectedFamilies ? {
+          shouldSkip: (ruleId) => {
+            const family = crsRuleFamily(ruleId);
+            return family !== undefined && !selectedFamilies.has(family);
+          },
+        } : {}),
         requestBodyAccess: inspectBody,
         captureDiagnostics: false,
       });
@@ -386,6 +425,14 @@ export async function createCrsWaf(
         contexts.set(request, { input, transaction: result.transaction });
       }
       return ruleHit(result, "request");
+    },
+    inspectInjectionText(text, { sqli = true, xss = true } = {}) {
+      if (typeof text !== "string" || !text) return { sqli: { matched: false, fingerprint: "" }, xss: false };
+      const byteText = toByteString(text);
+      return {
+        sqli: sqli ? lazyDetectors.sqli(byteText) : { matched: false, fingerprint: "" },
+        xss: xss ? lazyDetectors.xss(byteText) : false,
+      };
     },
     async inspectResponse({ request, response, tryReserveBuffer = () => true, releaseBuffer = () => {} }) {
       const context = contexts.get(request);

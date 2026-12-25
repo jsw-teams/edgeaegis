@@ -32,7 +32,7 @@ test("upstream connector sends bounded aggregated evidence and accepts a version
     evidenceId: "l2:api:abc",
     model: "robust-baseline-v1",
     anomalyDetected: true,
-    confirmedRuleIds: ["seclang-932100", "invalid"],
+    confirmedRuleIds: ["seclang-932100", "stream-libinjection-sqli", "invalid"],
     suggestedPolicy: { burst: 4, refillPerSec: 1 },
   };
   connector.publish(report, {
@@ -48,7 +48,7 @@ test("upstream connector sends bounded aggregated evidence and accepts a version
   assert.equal(payload.action, "l2_report");
   assert.equal(payload.schema, "edgeaegis.l2.v1");
   assert.equal(payload.service, "api-prod");
-  assert.deepEqual(payload.confirmedRuleIds, ["932100"]);
+  assert.deepEqual(payload.confirmedRuleIds, ["932100", "stream-libinjection-sqli"]);
   const expectedSignature = createHmac("sha256", "test-shared-webhook-secret-at-least-32-bytes")
     .update(sent.init.headers["x-edgeaegis-timestamp"] + "." + sent.init.body).digest("hex");
   assert.equal(sent.init.headers["x-edgeaegis-signature"], "sha256=" + expectedSignature);

@@ -2,7 +2,7 @@ import { parseIp } from "./ip-address.js";
 
 const MINUTE_MS = 60_000;
 const ROUTE_ID = /^[a-z][a-z0-9._-]{0,63}$/;
-const CRS_RULE_ID = /^seclang-\d{1,12}$/;
+const CRS_RULE_ID = /^(?:seclang-\d{1,12}|stream-libinjection-(?:sqli|xss)|edge-partial-(?:protocol-nul|lfi-path|restricted-file|sensitive-file|rce-command|ssrf-metadata|ssrf-loopback|php-wrapper|java-jndi|node-exec))$/;
 const clamp = (value, minimum, maximum) => Math.min(maximum, Math.max(minimum, value));
 
 function boundedInteger(value, name, fallback, minimum, maximum) {

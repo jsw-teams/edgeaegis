@@ -57,11 +57,13 @@ function targetUrlFor(targetBase, requestUrl, route) {
   return result;
 }
 
-function makeRequestHeaders(request, url, route, clientIp, websocketUpgrade) {
+function makeRequestHeaders(request, url, route, clientIp, websocketUpgrade, requestId) {
   const headers = new Headers();
   copyEndToEndHeaders(request.headers, headers);
   for (const name of route.proxy.removeRequestHeaders) headers.delete(name);
   for (const [name, value] of Object.entries(route.proxy.requestHeaders)) headers.set(name, value);
+  if (typeof requestId === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(requestId))
+    headers.set("x-edgeaegis-request-id", requestId);
 
   if (route.proxy.forwardHeaders) {
     // The adapter supplies a platform-verified address. Incoming client values
@@ -430,7 +432,7 @@ export function createProxyHandler({
     return response;
   }
 
-  const forwardRequest = async function forwardRequest(request, url, route, bodyBytes, { clientIp = "" } = {}) {
+  const forwardRequest = async function forwardRequest(request, url, route, bodyBytes, { clientIp = "", requestId } = {}) {
     const rawTargets = [route.target, ...(route.upstreams || [])];
     const targets = rawTargets.map((raw) => new URL(raw));
     const first = cursors.get(route) ?? 0;
@@ -471,7 +473,7 @@ export function createProxyHandler({
       attempted++;
 
       const websocketUpgrade = isWebSocketUpgrade(request);
-      const headers = makeRequestHeaders(request, url, route, clientIp, websocketUpgrade);
+      const headers = makeRequestHeaders(request, url, route, clientIp, websocketUpgrade, requestId);
       const controller = new AbortController();
       const abortFromRequest = () => controller.abort(request.signal.reason);
       let requestBodyError;

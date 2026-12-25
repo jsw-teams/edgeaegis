@@ -58,6 +58,15 @@ test("a trusted stub of a numbered inbound disposition is separated from other s
  assert.notEqual(outbound.events[0].confirmedInbound,true);
 });
 
+test("precise partial signals teach L2 using only a verified corresponding CRS rule id",async()=>{
+ const result={rule:{id:"edge-partial-lfi-path",crsRuleId:"930110"},target:"request",status:403,partial:true};
+ const a=app({result});
+ assert.equal((await a.call()).status,403);
+ assert.deepEqual(a.samples,[{routeId:"read",outcome:"confirmed",ruleId:"seclang-930110"}]);
+ assert.equal(a.events[0].ruleId,"edge-partial-lfi-path");
+ assert.equal(a.events[0].crsRuleId,"930110");
+});
+
 test("rate-limit exclusions, client errors, upstream failures and OPTIONS are not positive labels",async()=>{
  const preflight=app();
  assert.equal((await preflight.call("OPTIONS")).status,200);
@@ -88,7 +97,7 @@ test("L2 learning ignores mode bindings and never receives request data",async()
  assert.equal(a.samples[0].routeId,"read");
 });
 
-test("trained L2 automatically limits a client after the full CRS request inspection",async()=>{
+test("trained L2 automatically limits a client after the shared request feature inspection",async()=>{
  const minute=60_000, start=1_800_000_000_000;
  let now=start, inbound=0, outbound=0, handled=0;
  const learner=createAdaptiveProtection({

@@ -7,7 +7,7 @@
  * - token 绑定会话、用途（purpose）与作用范围（scope）
  * - 区分浏览器挑战流与 API 客户端签名流（timestamp + nonce + signature）
  * - 无 JS / 无障碍 / 合法机器客户端可配置策略
- * - 挑战通过仅更新风险状态与 TTL，绝不跳过完整 OWASP CRS 检测
+ * - 挑战通过仅更新风险状态与 TTL，绝不跳过 CRS 特征检测
  */
 
 const ENCODER = new TextEncoder();

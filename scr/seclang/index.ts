@@ -270,7 +270,37 @@ function compilerError(message, statement) {
   };
 }
 
-function compileSelector(text, regexBackend, requiredLiteralMatcherPlan, cache) {
+function compileDeferredFastRegex(source, phraseFiles, requiredLiteralMatcherPlan) {
+  const binding = requiredLiteralMatcherPlan?.bindings?.get(source);
+  let compiled: FastRegex | undefined;
+  let attempted = false;
+  const fastRegex: FastRegex = {
+    usesHelpers: true,
+    planSource: source,
+    ...(binding
+      ? {
+          requiredLiteralIds: binding.ids,
+          ...(binding.groupIds ? { requiredLiteralGroupIds: binding.groupIds } : {}),
+          ...(binding.alternativeIds ? { requiredLiteralAlternativeIds: binding.alternativeIds } : {}),
+        }
+      : {}),
+    test(value, helpers) {
+      if (!attempted) {
+        const localPlan = binding ? { bindings: new Map([[source, binding]]) } : undefined;
+        compiled = compileFastRegex(source, phraseFiles, localPlan);
+        attempted = true;
+      }
+      return compiled ? compiled.test(value, helpers) : true;
+    },
+    releaseLiteralPlan() {
+      compiled?.releaseLiteralPlan?.();
+      compiled = undefined;
+      attempted = false;
+    },
+  };
+  return fastRegex;
+}
+function compileSelector(text, regexBackend, requiredLiteralMatcherPlan, cache, lazyFastRegex = false) {
   const cached = cache?.get(text);
   if (cached) return cached;
   const selectors = [];
@@ -313,7 +343,9 @@ function compileSelector(text, regexBackend, requiredLiteralMatcherPlan, cache) 
       if (!regexBackend) throw new Error("Regex selectors require the PCRE2 backend");
       const pattern = `(?i)${key.slice(1, -1)}`;
       keyRegex = regexBackend.compile(pattern);
-      keyFastRegex = compileFastRegex(pattern, undefined, requiredLiteralMatcherPlan);
+      keyFastRegex = lazyFastRegex
+        ? compileDeferredFastRegex(pattern, undefined, requiredLiteralMatcherPlan)
+        : compileFastRegex(pattern, undefined, requiredLiteralMatcherPlan);
     }
     selectors.push({
       negative,
@@ -330,7 +362,7 @@ function compileSelector(text, regexBackend, requiredLiteralMatcherPlan, cache) 
   cache?.set(text, selectors);
   return selectors;
 }
-function compileOperator(text, phraseFiles, regexBackend, detectors, fileName, requiredLiteralMatcherPlan, cache) {
+function compileOperator(text, phraseFiles, regexBackend, detectors, fileName, requiredLiteralMatcherPlan, cache, lazyFastRegex = false) {
   const cacheKey = `${fileName ?? "main.conf"}\0${text}`;
   const cached = cache?.get(cacheKey);
   if (cached) return cached;
@@ -350,7 +382,9 @@ function compileOperator(text, phraseFiles, regexBackend, detectors, fileName, r
   }
   let regex: SecLangRegex | undefined;
   const fastRegex = op === "rx" && !dynamic
-    ? compileFastRegex(operand, phraseFiles, requiredLiteralMatcherPlan)
+    ? lazyFastRegex
+      ? compileDeferredFastRegex(operand, phraseFiles, requiredLiteralMatcherPlan)
+      : compileFastRegex(operand, phraseFiles, requiredLiteralMatcherPlan)
     : undefined;
   if (op === "rx" && !regexBackend) throw new Error("Regex operators require the PCRE2 backend");
   if (op === "rx" && !dynamic) {
@@ -564,6 +598,8 @@ export interface CompileSecLangOptions extends SecLangSourceOptions {
   strict?: boolean;
   /** Defer PCRE2 WASM compilation until a regex is first evaluated (after build-time strict validation). */
   lazyRegex?: boolean;
+  /** Defer native literal prefilter preparation until the rule is selected and evaluated. */
+  lazyFastRegex?: boolean;
   regexBackend?: SecLangRegexBackend;
   detectors?: InjectionDetectors;
   /** Expanded parser AST produced at build time from the same verified source bundle. */
@@ -579,6 +615,7 @@ export function compileSecLang(
     phraseFiles = {},
     strict = false,
     lazyRegex = false,
+    lazyFastRegex = false,
     regexBackend,
     detectors,
     precompiledStatements,
@@ -766,7 +803,7 @@ export function compileSecLang(
         if (stmt.args.length !== 2 || !/^\d+$/.test(stmt.args[0]))
           throw new Error("Malformed SecRuleUpdateTargetById");
         // Exclusion-only target lists are valid updates, unlike standalone rule selectors.
-        const targets = compileSelector(`TX|${stmt.args[1]}`, regexBackend, requiredLiteralMatcherPlan, selectorCache).slice(1);
+        const targets = compileSelector(`TX|${stmt.args[1]}`, regexBackend, requiredLiteralMatcherPlan, selectorCache, lazyFastRegex).slice(1);
         targetUpdates.push({ id: stmt.args[0], targets, statement: stmt });
       } catch (error) {
         unsupported.push(compilerError(String(error.message), stmt));
@@ -786,10 +823,10 @@ export function compileSecLang(
     try {
       const isAction = stmt.directive === "SecAction";
       const [selectorsText, operatorText, actionText = ""] = stmt.args;
-      const selectors = isAction ? [] : compileSelector(selectorsText, regexBackend, requiredLiteralMatcherPlan, selectorCache);
+      const selectors = isAction ? [] : compileSelector(selectorsText, regexBackend, requiredLiteralMatcherPlan, selectorCache, lazyFastRegex);
       const operator = isAction
         ? undefined
-        : compileOperator(operatorText, phraseFiles, regexBackend, detectors, stmt.file, requiredLiteralMatcherPlan, operatorCache);
+        : compileOperator(operatorText, phraseFiles, regexBackend, detectors, stmt.file, requiredLiteralMatcherPlan, operatorCache, lazyFastRegex);
       const explicit = parseActions(isAction ? selectorsText : actionText);
       if (
         isAction &&
@@ -834,6 +871,7 @@ export function compileSecLang(
             regexBackend,
             requiredLiteralMatcherPlan,
             selectorCache,
+            lazyFastRegex,
           ).slice(1);
         }
       }

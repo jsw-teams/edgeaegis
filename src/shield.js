@@ -8,7 +8,7 @@
  * 4. 静态 CIDR IP 组阻断 / 限流与封禁检查 (O(1) LRU)
  * 5. 跨请求行为关联与自适应风险决策（observe / rate_limit / challenge / block / temp_ban）
  * 6. 可选共享情报高置信阻断 & CVE 虚拟补丁（临时缓解层）
- * 7. 完整 OWASP CRS / SecLang 或显式选择的本地规则引擎（白名单与挑战通过均不跳过 CRS）
+ * 7. 共享 CRS 特征选取 + 有界流式请求检查（白名单与挑战通过均不跳过检查）
  * 8. 分发至同运行时业务函数或流式反向代理，响应检查与安全响应头
  */
 import { sanitizeIntelSignal } from "./shared-intel.js";
@@ -16,10 +16,165 @@ import { createErrorPageResponse, validateErrorPage } from "./error-pages.js";
 import { createFunctionContext } from "./function-registry.js";
 import { createFirewallModules } from "./firewall/modules.js";
 import { createRouter } from "./router.js";
+import { createRequestFeatureScannerForRequest, requestFeatureFamilies } from "./request-features.js";
 
 const UTF8_DECODER = new TextDecoder();
 const NOOP = () => {};
 const NATIVE_RULE_ID = /^seclang-\d{1,12}$/;
+const PARTIAL_CRS_SIGNAL_ID = /^edge-partial-(?:protocol-nul|lfi-path|restricted-file|sensitive-file|rce-command|ssrf-metadata|ssrf-loopback|php-wrapper|java-jndi|node-exec)$/;
+const STREAM_INSPECTION_THRESHOLD_BYTES = 256 * 1024;
+
+function createStreamInspectedRequest(request, maxBytes, scanner, enforce) {
+  if (!request.body) throw new TypeError("stream inspection requires a request body");
+  const reader = request.body.getReader();
+  let bytesRead = 0;
+  let completed = false;
+  let cancelled = false;
+  let hit;
+  let failure;
+  let cpuMs = 0;
+  let prefaceBytes = 0;
+  let prefaceReady = false;
+  let pendingChunk;
+  const prefaceChunks = [];
+  const PREFACE_BYTES = 64 * 1024;
+  const cancelReader = (reason) => {
+    void reader.cancel(reason).finally(() => {
+      try { reader.releaseLock(); } catch { /* already released */ }
+    }).catch(() => {});
+  };
+  const scanChunk = (value) => {
+    const startedAt = globalThis.performance?.now?.() ?? Date.now();
+    const result = scanner.write(value);
+    cpuMs += (globalThis.performance?.now?.() ?? Date.now()) - startedAt;
+    hit = result.hits[0];
+    return result;
+  };
+  const finishScan = () => {
+    const startedAt = globalThis.performance?.now?.() ?? Date.now();
+    const result = scanner.finish();
+    cpuMs += (globalThis.performance?.now?.() ?? Date.now()) - startedAt;
+    completed = true;
+    hit = result.hits[0];
+    return result;
+  };
+  const inspectRequestBody = new ReadableStream({
+    async pull(controller) {
+      if (cancelled) return;
+      try {
+        if (!prefaceReady) {
+          while (prefaceBytes < PREFACE_BYTES) {
+            const item = await reader.read();
+            if (item.done) {
+              const result = finishScan();
+              try { reader.releaseLock(); } catch { /* already released */ }
+              if (enforce && hit) {
+                const error = new Error("waf_stream_block");
+                error.name = "WafStreamBlockError";
+                controller.error(error);
+                return;
+              }
+              prefaceReady = true;
+              for (const chunk of prefaceChunks) controller.enqueue(chunk);
+              controller.close();
+              return;
+            }
+            bytesRead += item.value.byteLength;
+            if (bytesRead > maxBytes) {
+              failure = { name: "PayloadTooLargeError", code: "payload_too_large" };
+              cancelReader(failure);
+              const error = new Error(failure.code);
+              error.name = failure.name;
+              controller.error(error);
+              return;
+            }
+            scanChunk(item.value);
+            if (enforce && hit) {
+              cancelReader(hit);
+              const error = new Error(hit.id);
+              error.name = "WafStreamBlockError";
+              controller.error(error);
+              return;
+            }
+            const remaining = PREFACE_BYTES - prefaceBytes;
+            const prefixPart = item.value.subarray(0, remaining);
+            prefaceChunks.push(prefixPart);
+            prefaceBytes += prefixPart.byteLength;
+            if (item.value.byteLength > prefixPart.byteLength)
+              pendingChunk = item.value.subarray(prefixPart.byteLength);
+          }
+          prefaceReady = true;
+          for (const chunk of prefaceChunks) controller.enqueue(chunk);
+          return;
+        }
+
+        if (pendingChunk) {
+          const chunk = pendingChunk;
+          pendingChunk = undefined;
+          controller.enqueue(chunk);
+          return;
+        }
+        const item = await reader.read();
+        if (item.done) {
+          const result = finishScan();
+          try { reader.releaseLock(); } catch { /* already released */ }
+          if (enforce && hit) {
+            const error = new Error("waf_stream_block");
+            error.name = "WafStreamBlockError";
+            controller.error(error);
+            return;
+          }
+          controller.close();
+          return;
+        }
+        bytesRead += item.value.byteLength;
+        if (bytesRead > maxBytes) {
+          failure = { name: "PayloadTooLargeError", code: "payload_too_large" };
+          cancelReader(failure);
+          const error = new Error(failure.code);
+          error.name = failure.name;
+          controller.error(error);
+          return;
+        }
+        scanChunk(item.value);
+        if (enforce && hit) {
+          cancelReader(hit);
+          const error = new Error(hit.id);
+          error.name = "WafStreamBlockError";
+          controller.error(error);
+          return;
+        }
+        controller.enqueue(item.value);
+      } catch (error) {
+        failure ||= { name: error?.name || "StreamError", code: "request_body_interrupted" };
+        controller.error(error);
+      }
+    },
+    async cancel(reason) {
+      cancelled = true;
+      try { await reader.cancel(reason); } catch { /* reader may already be cancelled */ }
+      try { reader.releaseLock(); } catch { /* already released */ }
+    },
+  }, { highWaterMark: 0 });
+  const init = { body: inspectRequestBody, duplex: "half" };
+  const inspectedRequest = new Request(request, init);
+  return Object.freeze({
+    request: inspectedRequest,
+    scanner,
+    get hit() { return hit; },
+    get failure() { return failure; },
+    get bytesRead() { return bytesRead; },
+    get cpuMs() { return cpuMs; },
+    get completed() { return completed; },
+    get cancelled() { return cancelled; },
+    snapshot() { return scanner.snapshot(); },
+    async cancel(reason) {
+      cancelled = true;
+      await reader.cancel(reason).catch(() => {});
+      try { reader.releaseLock(); } catch { /* already released */ }
+    },
+  });
+}
 
 
 function inferCategory(ruleId = "") {
@@ -29,11 +184,19 @@ function inferCategory(ruleId = "") {
   if (id.includes("932") || id.includes("cmd") || id.includes("rce")) return "rce";
   if (id.includes("930") || id.includes("lfi") || id.includes("traversal")) return "lfi";
   if (id.includes("ssrf")) return "ssrf";
+  if (id.includes("php")) return "php";
+  if (id.includes("java")) return "java";
+  if (id.includes("node")) return "node";
   if (id.includes("913") || id.includes("bot") || id.includes("scanner")) return "scanner";
   if (id.includes("vpatch") || id.includes("cve")) return "cve";
   if (id.includes("intel")) return "intel";
   if (id.includes("920") || id.includes("921")) return "protocol";
   return "custom";
+}
+
+function learningRuleId(rule = {}) {
+  const crsRuleId = String(rule.crsRuleId || "");
+  return /^\d{1,12}$/.test(crsRuleId) ? `seclang-${crsRuleId}` : rule.id;
 }
 
 export function createShield(config = {}, runtime = {}) {
@@ -44,6 +207,7 @@ export function createShield(config = {}, runtime = {}) {
     maxHeadersCount: config.limits?.maxHeadersCount ?? 64,
     maxConcurrentRequests: config.limits?.maxConcurrentRequests ?? 128,
     maxQueuedRequests: config.limits?.maxQueuedRequests ?? 128,
+    maxQueuedPerClient: config.limits?.maxQueuedPerClient ?? 16,
     maxQueueWaitMs: config.limits?.maxQueueWaitMs ?? 25,
     upstreamTimeoutMs: config.limits?.upstreamTimeoutMs ?? 10000
   };
@@ -54,6 +218,7 @@ export function createShield(config = {}, runtime = {}) {
     ["maxHeadersCount", limits.maxHeadersCount, 8, 256],
     ["maxConcurrentRequests", limits.maxConcurrentRequests, 1, 10000],
     ["maxQueuedRequests", limits.maxQueuedRequests, 0, 10000],
+    ["maxQueuedPerClient", limits.maxQueuedPerClient, 1, 10000],
     ["maxQueueWaitMs", limits.maxQueueWaitMs, 1, 250],
     ["upstreamTimeoutMs", limits.upstreamTimeoutMs, 1, 120000]
   ]) {
@@ -166,7 +331,17 @@ export function createShield(config = {}, runtime = {}) {
   }
 
   let activeRequests = 0;
-  const admissionQueue = [];
+  let requestSequence = 0;
+  // Weighted, class-aware admission avoids letting one large upload sit in
+  // front of short control requests. Each lane is FIFO; the lane scheduler is
+  // weighted round robin (short:normal:large = 4:2:1). A source also has a
+  // bounded number of queued slots, so one noisy neighbor cannot fill the
+  // shared queue. All admitted requests still pass through the same CRS path.
+  const admissionQueues = [[], [], []];
+  const admissionSchedule = [0, 0, 0, 0, 1, 1, 2];
+  const queuedByClient = new Map();
+  let queuedRequestCount = 0;
+  let admissionScheduleCursor = 0;
   let bufferedBodyBytes = 0;
   let largeBodyBufferActive = false;
   const bufferWaiters = [];
@@ -185,6 +360,25 @@ export function createShield(config = {}, runtime = {}) {
     rejectedOverload: 0,
     queuedRequests: 0,
     queueTimeouts: 0,
+    crsPartialRequests: 0,
+    featureProfileRequests: 0,
+    streamingInspectionRequests: 0,
+    streamingInspectionBytes: 0,
+    streamingInspectionCpuMs: 0,
+    streamingInspectionIncomplete: 0,
+    streamingDeepScanCapped: 0,
+    streamingLexicalScanCapped: 0,
+    streamingDetectorFailures: 0,
+    featureDetectorFailures: 0,
+    streamingFeatureBlocks: 0,
+    streamingFeatureObservations: 0,
+    featureProfileHits: 0,
+    featureFamilySelections: {
+      sqli: 0, xss: 0, lfi: 0, rfi: 0, rce: 0, php: 0, node: 0,
+      java: 0, ssrf: 0, session: 0, scanner: 0, "binary-content": 0, "encoded-content": 0,
+      protocol: 0, generic: 0,
+    },
+    wafSyncCpu: { calls: 0, totalMs: 0, maxMs: 0, over5Ms: 0, buckets: [0, 0, 0, 0, 0] },
     proxied: 0,
     functionCalls: 0,
     moduleUnavailable: 0,
@@ -228,31 +422,88 @@ export function createShield(config = {}, runtime = {}) {
     };
   }
 
-  function admitRequest(request) {
+  function measureWafSync(operation) {
+    const startedAt = globalThis.performance?.now?.() ?? Date.now();
+    try {
+      return operation();
+    } finally {
+      const duration = Math.max(0, (globalThis.performance?.now?.() ?? Date.now()) - startedAt);
+      const runtime = stats.wafSyncCpu;
+      runtime.calls += 1;
+      runtime.totalMs += duration;
+      runtime.maxMs = Math.max(runtime.maxMs, duration);
+      if (duration > 5) runtime.over5Ms += 1;
+      const bucket = duration <= 0.1 ? 0 : duration <= 0.5 ? 1 : duration <= 1 ? 2 : duration <= 5 ? 3 : 4;
+      runtime.buckets[bucket] += 1;
+    }
+  }
+
+  function classifyAdmissionRequest(request) {
+    const method = request.method.toUpperCase();
+    const contentLength = Number(request.headers.get("content-length"));
+    if ((request.headers.get("content-type") || "").toLowerCase().startsWith("multipart/")) return 2;
+    if ((method === "GET" || method === "HEAD" || method === "OPTIONS") &&
+        (!Number.isFinite(contentLength) || contentLength === 0) && !request.body) return 0;
+    if (Number.isFinite(contentLength) && contentLength > STREAM_INSPECTION_THRESHOLD_BYTES) return 2;
+    return 1;
+  }
+
+  function removeQueuedWaiter(waiter) {
+    if (!waiter.queued) return;
+    const lane = admissionQueues[waiter.lane];
+    const index = lane.indexOf(waiter);
+    if (index >= 0) lane.splice(index, 1);
+    waiter.queued = false;
+    queuedRequestCount -= 1;
+  }
+
+  function releaseClientQueueSlot(waiter) {
+    if (!waiter.clientCounted) return;
+    waiter.clientCounted = false;
+    const pending = (queuedByClient.get(waiter.clientKey) || 1) - 1;
+    if (pending > 0) queuedByClient.set(waiter.clientKey, pending);
+    else queuedByClient.delete(waiter.clientKey);
+  }
+
+  function admitRequest(request, clientIp) {
     if (activeRequests < limits.maxConcurrentRequests) {
       activeRequests += 1;
       return Promise.resolve(true);
     }
-    if (limits.maxQueuedRequests === 0 || admissionQueue.length >= limits.maxQueuedRequests) {
+    const clientKey = typeof clientIp === "string" && clientIp.length <= 128 && clientIp.length > 0
+      ? clientIp
+      : undefined;
+    if (limits.maxQueuedRequests === 0 || queuedRequestCount >= limits.maxQueuedRequests ||
+        (clientKey && (queuedByClient.get(clientKey) || 0) >= limits.maxQueuedPerClient)) {
       stats.rejectedOverload += 1;
       return Promise.resolve(false);
     }
     stats.queuedRequests += 1;
     return new Promise((resolve) => {
-      const waiter = { request, resolve, timer: undefined, abort: undefined, settled: false };
+      const waiter = {
+        request,
+        resolve,
+        lane: classifyAdmissionRequest(request),
+        clientKey,
+        clientCounted: false,
+        queued: false,
+        timer: undefined,
+        abort: undefined,
+        settled: false,
+      };
       const finish = (admitted, timedOut = false) => {
         if (waiter.settled) return;
         waiter.settled = true;
         clearTimeout(waiter.timer);
         request.signal.removeEventListener("abort", waiter.abort);
         if (!admitted) {
-          const index = admissionQueue.indexOf(waiter);
-          if (index >= 0) admissionQueue.splice(index, 1);
+          removeQueuedWaiter(waiter);
           if (timedOut) {
             stats.queueTimeouts += 1;
             stats.rejectedOverload += 1;
           }
         }
+        releaseClientQueueSlot(waiter);
         resolve(admitted);
       };
       waiter.finish = finish;
@@ -263,14 +514,36 @@ export function createShield(config = {}, runtime = {}) {
         return;
       }
       request.signal.addEventListener("abort", waiter.abort, { once: true });
-      admissionQueue.push(waiter);
+      admissionQueues[waiter.lane].push(waiter);
+      waiter.queued = true;
+      queuedRequestCount += 1;
+      if (clientKey) {
+        queuedByClient.set(clientKey, (queuedByClient.get(clientKey) || 0) + 1);
+        waiter.clientCounted = true;
+      }
     });
   }
 
+  function takeNextQueuedWaiter() {
+    for (let attempt = 0; attempt < admissionSchedule.length; attempt += 1) {
+      const laneIndex = admissionSchedule[admissionScheduleCursor];
+      admissionScheduleCursor = (admissionScheduleCursor + 1) % admissionSchedule.length;
+      const lane = admissionQueues[laneIndex];
+      while (lane.length) {
+        const waiter = lane.shift();
+        if (waiter.settled) continue;
+        waiter.queued = false;
+        queuedRequestCount -= 1;
+        return waiter;
+      }
+    }
+    return undefined;
+  }
+
   function releaseRequestSlot() {
-    while (admissionQueue.length) {
-      const waiter = admissionQueue.shift();
-      if (waiter.settled) continue;
+    while (queuedRequestCount > 0) {
+      const waiter = takeNextQueuedWaiter();
+      if (!waiter) break;
       if (waiter.abort && waiter.request?.signal?.aborted) {
         waiter.finish(false);
         continue;
@@ -535,6 +808,7 @@ export function createShield(config = {}, runtime = {}) {
           ip: clientIp,
           path,
           ruleId: hit.rule.id,
+          ...(hit.rule.crsRuleId ? { crsRuleId: hit.rule.crsRuleId } : {}),
           target: hit.target,
         }, requestContext);
         if (waf.mode === "block") {
@@ -545,7 +819,7 @@ export function createShield(config = {}, runtime = {}) {
             rateLimiter.recordAttack(clientIp);
             adaptiveRisk.attack(clientIp, Date.now(), {
               ...riskMeta,
-              ruleId: hit.rule.id,
+              ruleId: learningRuleId(hit.rule),
               category: inferCategory(hit.rule.id),
               severity: "high",
               path,
@@ -570,19 +844,25 @@ export function createShield(config = {}, runtime = {}) {
 
   async function handle(request, ctx = {}) {
     stats.totalRequests += 1;
+    let streamInspection;
+    let finishStreamInspection = NOOP;
+    let dispatchRequest = request;
+    const requestId = typeof ctx.requestId === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(ctx.requestId)
+      ? ctx.requestId
+      : `ea-${Date.now().toString(36)}-${(requestSequence = (requestSequence + 1) >>> 0).toString(36)}`;
     const requestContext = onEvent ? {
       // Runtime secrets are not observable by event subscribers. Platforms
       // may explicitly allowlist non-secret bindings such as a service binding.
       env: safeEventEnv(ctx.env),
       ctx: ctx.ctx,
       rayId: ctx.rayId,
-      requestId: ctx.requestId,
+      requestId,
       method: request.method,
       clientIp: ctx.clientIp || "",
     } : undefined;
 
     // 1. Smooth short bursts with a small, bounded queue before returning overload.
-    if (!await admitRequest(request)) {
+    if (!await admitRequest(request, ctx.clientIp)) {
       const response = makeErrorResponse(request, 503, "server_overloaded");
       response.headers.set("retry-after", "1");
       return response;
@@ -656,6 +936,84 @@ export function createShield(config = {}, runtime = {}) {
       const rateLimitExempt = ipGroupMatch?.action === "allow" || waf.isAllowlisted(url.pathname, clientIp);
       const skipWaf = !wafInspector && rateLimitExempt;
 
+      let streamInspectionReported = false;
+      finishStreamInspection = () => {
+        if (!streamInspection || streamInspectionReported) return null;
+        streamInspectionReported = true;
+        const result = streamInspection.snapshot();
+        stats.streamingInspectionBytes += streamInspection.bytesRead;
+        stats.streamingInspectionCpuMs += streamInspection.cpuMs;
+        stats.streamingDetectorFailures += result.detectorFailures;
+        if (!streamInspection.completed && !streamInspection.hit && !streamInspection.failure) {
+          stats.streamingInspectionIncomplete += 1;
+          void streamInspection.cancel(new Error("request body was not fully consumed"));
+        }
+        if (result.finished && !result.completeDeepScan) stats.streamingDeepScanCapped += 1;
+        if (result.finished && !result.lexicalScanComplete) stats.streamingLexicalScanCapped += 1;
+        if (streamInspection.failure?.name === "PayloadTooLargeError")
+          return makeErrorResponse(request, 413, "payload_too_large");
+        const hit = streamInspection.hit || result.hits[0];
+        const signalFamilies = result.families.filter((family) =>
+          !["protocol", "generic"].includes(family));
+        for (const family of result.families) {
+          if (Object.hasOwn(stats.featureFamilySelections, family)) stats.featureFamilySelections[family] += 1;
+        }
+        if (!hit) {
+          if (signalFamilies.length) {
+            stats.streamingFeatureObservations += 1;
+            emitEvent({
+              type: "waf_stream_features",
+              ip: clientIp,
+              path: url.pathname,
+              families: signalFamilies,
+              inspectionTier: "stream-feature",
+              scannedBytes: streamInspection.bytesRead,
+              deepScanChars: result.deepScanChars,
+              lexicalScanBytes: result.lexicalScanBytes,
+              lexicalScanComplete: result.lexicalScanComplete,
+              detectorFailures: result.detectorFailures,
+            }, requestContext);
+          }
+          return null;
+        }
+        const category = inferCategory(hit.id);
+        emitEvent({
+          type: waf.mode === "block" ? "waf_hit" : "waf_stream_signal",
+          mode: waf.mode,
+          ip: clientIp,
+          path: url.pathname,
+          ruleId: hit.id,
+          ...(hit.crsRuleId ? { crsRuleId: hit.crsRuleId } : {}),
+          category,
+          inspectionTier: "stream-feature",
+          scannedBytes: streamInspection.bytesRead,
+          deepScanChars: result.deepScanChars,
+          lexicalScanBytes: result.lexicalScanBytes,
+          lexicalScanComplete: result.lexicalScanComplete,
+          detectorFailures: result.detectorFailures,
+        }, requestContext);
+        if (waf.mode !== "block") {
+          stats.streamingFeatureObservations += 1;
+          return null;
+        }
+        if (!rateLimitExempt && route.adaptiveId)
+          observeAdaptive(route.adaptiveId, "confirmed", learningRuleId(hit), clientIp, ctx);
+        stats.blockedWaf += 1;
+        stats.featureProfileHits += 1;
+        stats.streamingFeatureBlocks += 1;
+        if (!rateLimitExempt) {
+          rateLimiter.recordAttack(clientIp);
+          adaptiveRisk.attack(clientIp, Date.now(), {
+            ...riskMeta,
+            ruleId: learningRuleId(hit),
+            category,
+            severity: "high",
+            path: url.pathname,
+          });
+        }
+        return makeBlockedResponse(request, 403, "waf_blocked", hit.id);
+      };
+
       if (!rateLimitExempt) {
         const risk = adaptiveRisk.observe(clientIp, url.pathname, Date.now(), riskMeta);
         if (risk.blocked) {
@@ -708,7 +1066,7 @@ export function createShield(config = {}, runtime = {}) {
               });
             }
           } else {
-            // 挑战通过仅适度缓解风险分与更新 TTL，绝不跳过下方完整 CRS 检测
+            // Challenge success only lowers adaptive risk; WAF feature selection still runs below.
             adaptiveRisk.recordChallengePass(clientIp, Date.now(), riskMeta);
           }
         }
@@ -735,7 +1093,7 @@ export function createShield(config = {}, runtime = {}) {
         }
       }
 
-      // 6. WAF 检测。完整 CRS 不受限流白名单或挑战通过影响。
+      // 6. WAF detection. Allowlists and challenge success do not bypass selected rule families.
       let bodyBytes;
       const keepBodyForResponseInspection = !skipWaf && waf.enabled &&
         wafInspector?.stats?.responseRequiresRequestBody === true;
@@ -746,17 +1104,17 @@ export function createShield(config = {}, runtime = {}) {
       let adaptiveRouteId = adaptiveEligible ? route.adaptiveId : undefined;
       if (!skipWaf && waf.enabled) {
         let bodyText = "";
+        let featureProfile;
         const hasBody = request.method !== "GET" && request.method !== "HEAD";
         const inspectRequestBody = hasBody && waf.inspectBody;
-        // Run CRS request-header/URI rules before consuming an upload stream.
-        // A confirmed phase-1 block can terminate a malicious large upload
-        // without allocating its body; phase 2 still runs on the complete body
-        // for every request that passes this gate.
-        let hit = wafInspector?.inspectHeaders?.({
+        // Check URI and headers before consuming an upload stream. A confirmed
+        // high-confidence signal can terminate a malicious upload without
+        // allocating its body; remaining content uses the bounded feature path.
+        let hit = measureWafSync(() => wafInspector?.inspectHeaders?.({
           request,
           clientIp,
           inspectBody: waf.inspectBody,
-        }) ?? null;
+        }) ?? null);
         if (!hit && inspectRequestBody) {
           const lightInspectionLimit = wafInspector ? routeMaxBodyBytes : Math.min(routeMaxBodyBytes, waf.maxInspectBodyBytes);
           const declaredLength = Number(request.headers.get("content-length"));
@@ -764,21 +1122,54 @@ export function createShield(config = {}, runtime = {}) {
             cancelBody(request.body);
             return makeErrorResponse(request, 413, "body_inspection_limit");
           }
-          const buffered = await readBoundedBody(request, lightInspectionLimit, contentLengthHeader);
-          if (buffered.error === "request_aborted") return makeErrorResponse(request, 400, "request_body_interrupted");
-          if (buffered.error === "payload_too_large") {
-            const reason = !wafInspector && lightInspectionLimit < limits.maxBodyBytes
-              ? "body_inspection_limit"
-              : "payload_too_large";
-            return makeErrorResponse(request, 413, reason);
+          const contentType = (request.headers.get("content-type") || "").toLowerCase();
+          const declaredKnown = contentLengthHeader !== null && Number.isSafeInteger(declaredLength) && declaredLength >= 0;
+          const streamBody = Boolean(wafInspector && request.body && !keepBodyForResponseInspection &&
+            !hasCrsCustomBodyRules && !virtualPatchEngine.requiresBody &&
+            ((declaredKnown && declaredLength > STREAM_INSPECTION_THRESHOLD_BYTES) ||
+              (!declaredKnown && (routeMaxBodyBytes > STREAM_INSPECTION_THRESHOLD_BYTES || contentType.startsWith("multipart/")))));
+          if (streamBody) {
+            const scanner = createRequestFeatureScannerForRequest(request, {
+              inspectInjectionText: (text) => wafInspector.inspectInjectionText?.(text),
+              stopOnHit: waf.mode === "block",
+            });
+            streamInspection = createStreamInspectedRequest(request, lightInspectionLimit, scanner, waf.mode === "block");
+            dispatchRequest = streamInspection.request;
+            featureProfile = scanner.snapshot();
+            stats.streamingInspectionRequests += 1;
+          } else {
+            const buffered = await readBoundedBody(request, lightInspectionLimit, contentLengthHeader);
+            if (buffered.error === "request_aborted") return makeErrorResponse(request, 400, "request_body_interrupted");
+            if (buffered.error === "payload_too_large") {
+              const reason = !wafInspector && lightInspectionLimit < limits.maxBodyBytes
+                ? "body_inspection_limit"
+                : "payload_too_large";
+              return makeErrorResponse(request, 413, reason);
+            }
+            bodyBytes = buffered.bytes;
+            releaseBodyReservation = buffered.release;
+            if (!wafInspector) bodyText = UTF8_DECODER.decode(bodyBytes);
           }
-          bodyBytes = buffered.bytes;
-          releaseBodyReservation = buffered.release;
-          // CRS consumes the original bounded bytes so its JSON, XML, form, and
-          // multipart processors see the complete accepted body without an
-          // additional UTF-8 decode or the legacy 64 KiB light-engine cap.
-          if (!wafInspector) {
-            bodyText = UTF8_DECODER.decode(bodyBytes);
+        }
+
+        if (wafInspector) {
+          featureProfile ||= measureWafSync(() => requestFeatureFamilies(
+            request,
+            bodyBytes,
+            (text) => wafInspector.inspectInjectionText?.(text),
+            waf.mode === "block",
+          ));
+          stats.featureProfileRequests += 1;
+          stats.crsPartialRequests += 1;
+          stats.featureDetectorFailures += featureProfile.detectorFailures;
+          if (!streamInspection) {
+            for (const family of featureProfile.families) {
+              if (Object.hasOwn(stats.featureFamilySelections, family)) stats.featureFamilySelections[family] += 1;
+            }
+          }
+          if (!hit && featureProfile.hits.length) {
+            const streamHit = featureProfile.hits[0];
+            hit = { rule: { id: streamHit.id }, target: "request", status: 403 };
           }
         }
 
@@ -805,6 +1196,8 @@ export function createShield(config = {}, runtime = {}) {
             }, requestContext);
             if (vHit.enforced) {
               stats.blockedVirtualPatch += 1;
+              if (streamInspection) void streamInspection.cancel(vHit.rule.id);
+              else cancelBody(request.body);
               if (!rateLimitExempt) {
                 adaptiveRisk.attack(clientIp, Date.now(), {
                   ...riskMeta,
@@ -820,7 +1213,14 @@ export function createShield(config = {}, runtime = {}) {
         }
 
         const inspection = wafInspector
-          ? { request, bodyBytes, clientIp, inspectBody: true }
+          ? {
+              request,
+              bodyBytes,
+              clientIp,
+              inspectBody: !streamInspection,
+              ...(featureProfile ? { featureProfile } : {}),
+              ...(featureProfile ? { ruleFamilies: featureProfile.families } : {}),
+            }
           : {
               pathname: url.pathname,
               search: url.search,
@@ -833,9 +1233,13 @@ export function createShield(config = {}, runtime = {}) {
                 ? Array.from(request.headers, ([name, value]) => name + ": " + value).join("\n")
                 : undefined
             };
-        if (!hit) hit = wafInspector ? wafInspector.inspect(inspection) : waf.inspect(inspection);
+        if (!hit) hit = wafInspector
+          ? measureWafSync(() => wafInspector.inspect(inspection))
+          : waf.inspect(inspection);
         const confirmedInbound = Boolean(wafInspector && hit && !rateLimitExempt && waf.mode === "block" &&
-          (hit.status ?? 403) === 403 && NATIVE_RULE_ID.test(hit.rule.id));
+          (hit.status ?? 403) === 403 &&
+          (NATIVE_RULE_ID.test(hit.rule.id) || /^stream-libinjection-(?:sqli|xss)$/.test(hit.rule.id) ||
+            PARTIAL_CRS_SIGNAL_ID.test(hit.rule.id)));
         if (!hit && wafInspector && hasCrsCustomRules) {
           const customBodyText = hasCrsCustomBodyRules && bodyBytes
             ? UTF8_DECODER.decode(bodyBytes)
@@ -852,9 +1256,11 @@ export function createShield(config = {}, runtime = {}) {
         }
 
         if (hit) {
-          if (confirmedInbound) observeAdaptive(adaptiveRouteId, "confirmed", hit.rule.id, clientIp, ctx);
+          if (confirmedInbound) observeAdaptive(adaptiveRouteId, "confirmed", learningRuleId(hit.rule), clientIp, ctx);
           adaptiveRouteId = undefined;
           stats.blockedWaf += 1;
+          if (String(hit.rule.id).startsWith("stream-libinjection-") || PARTIAL_CRS_SIGNAL_ID.test(hit.rule.id))
+            stats.featureProfileHits += 1;
           const category = inferCategory(hit.rule.id);
           emitEvent({
             type: "waf_hit",
@@ -862,23 +1268,32 @@ export function createShield(config = {}, runtime = {}) {
             ip: clientIp,
             path: url.pathname,
             ruleId: hit.rule.id,
+            ...(hit.rule.crsRuleId ? { crsRuleId: hit.rule.crsRuleId } : {}),
             confirmedInbound,
             target: hit.target,
             category,
+            inspectionTier: featureProfile ? "selected-crs-signals" : "crs",
+            ...(featureProfile ? {
+              families: featureProfile.families,
+              deepScanComplete: featureProfile.completeDeepScan,
+              lexicalScanComplete: featureProfile.lexicalScanComplete,
+              detectorFailures: featureProfile.detectorFailures,
+            } : {}),
           }, requestContext);
           // Only apply a shared-intel block when a local rule has independently
           // matched and the deployment explicitly enabled high-confidence action.
-          // This preserves full CRS execution and avoids unauthenticated IP-only bans.
+          // This preserves local WAF enforcement and avoids unauthenticated IP-only bans.
+          const intelRuleId = learningRuleId(hit.rule);
           const fingerprint = (sharedIntel.uploadEnabled ||
             sharedIntel.autoApplyMode === "high_confidence_block")
             ? sanitizeIntelSignal({
-                category, ruleId: hit.rule.id, pathTemplate: url.pathname,
+                category, ruleId: intelRuleId, pathTemplate: url.pathname,
               }).sigHash
             : "";
           if (sharedIntel.uploadEnabled) {
             sharedIntel.queueSignal({
               category,
-              ruleId: hit.rule.id,
+              ruleId: intelRuleId,
               pathTemplate: url.pathname,
               confidence: 0.9,
               actionHint: waf.mode === "block" ? "block" : "observe",
@@ -897,11 +1312,13 @@ export function createShield(config = {}, runtime = {}) {
             }
           }
           if (waf.mode === "block") {
+            if (streamInspection) void streamInspection.cancel(hit.rule.id);
+            else cancelBody(request.body);
             if (!rateLimitExempt) {
               const tempBanned = rateLimiter.recordAttack(clientIp);
               adaptiveRisk.attack(clientIp, Date.now(), {
                 ...riskMeta,
-                ruleId: hit.rule.id,
+                ruleId: learningRuleId(hit.rule),
                 category,
                 severity: "high",
                 path: url.pathname,
@@ -934,7 +1351,7 @@ export function createShield(config = {}, runtime = {}) {
       if (!reviewedPolicyApplied && adaptive && typeof adaptive.check === "function" && adaptiveRouteId) {
         let decision;
         try { decision = adaptive.check({ routeId: adaptiveRouteId, clientIp }); }
-        catch { /* The bounded learned limiter cannot weaken the full CRS path. */ }
+        catch { /* The bounded learned limiter cannot weaken selected WAF checks. */ }
         if (decision?.allowed === false && Number.isSafeInteger(decision.retryAfter) &&
             decision.retryAfter >= 1 && decision.retryAfter <= 3600) {
           stats.blockedAdaptive += 1;
@@ -953,14 +1370,14 @@ export function createShield(config = {}, runtime = {}) {
         const fnName = route.target.slice("function:".length);
         const fn = Object.hasOwn(functions, fnName) ? functions[fnName] : undefined;
         if (typeof fn !== "function") return makeErrorResponse(request, 500, "function_not_found");
-        let functionRequest = bodyBytes === undefined ? request : new Request(request, { body: bodyBytes });
+        let functionRequest = bodyBytes === undefined ? dispatchRequest : new Request(dispatchRequest, { body: bodyBytes });
         const functionContext = createFunctionContext(route, {
           env: ctx.env,
           executionContext: ctx.ctx,
           url,
           clientIp,
           rayId: ctx.rayId,
-          requestId: ctx.requestId,
+          requestId,
           method: request.method,
           signal: request.signal,
         });
@@ -980,6 +1397,8 @@ export function createShield(config = {}, runtime = {}) {
           recordFunctionRuntime(finishedAt - startedAt, functionFailed);
         }
         functionRequest = undefined;
+        const streamResponse = finishStreamInspection();
+        if (streamResponse) return streamResponse;
         if (!keepBodyForResponseInspection) {
           bodyBytes = undefined;
           releaseBodyReservation();
@@ -989,7 +1408,9 @@ export function createShield(config = {}, runtime = {}) {
       }
 
       stats.proxied += 1;
-      const proxiedRes = await proxy(request, url, route, bodyBytes);
+      const proxiedRes = await proxy(dispatchRequest, url, route, bodyBytes, { clientIp, requestId });
+      const streamResponse = finishStreamInspection();
+      if (streamResponse) return streamResponse;
       if (!keepBodyForResponseInspection) {
         bodyBytes = undefined;
         releaseBodyReservation();
@@ -997,6 +1418,8 @@ export function createShield(config = {}, runtime = {}) {
       }
       return finalizeResponse(request, proxiedRes, { clientIp, path: url.pathname, skipWaf, requestContext, riskMeta, adaptiveRouteId, runtimeContext: ctx });
     } catch (error) {
+      const streamResponse = finishStreamInspection();
+      if (streamResponse) return streamResponse;
       let path = "/";
       try { path = new URL(request.url).pathname; } catch { /* Keep the safe fallback path. */ }
       emitEvent({
@@ -1006,6 +1429,7 @@ export function createShield(config = {}, runtime = {}) {
       }, requestContext);
       return makeErrorResponse(request, 500, "internal_error");
     } finally {
+      if (streamInspection) finishStreamInspection();
       releaseBodyReservation();
       releaseRequestSlot();
     }
@@ -1023,7 +1447,10 @@ export function createShield(config = {}, runtime = {}) {
       ...stats,
       functionRuntime: functionRuntimeSnapshot(),
       activeRequests,
-      admissionQueueLength: admissionQueue.length,
+      admissionQueueLength: queuedRequestCount,
+      queuedRequestsByClass: admissionQueues.map((queue) => queue.length),
+      featureFamilySelections: { ...stats.featureFamilySelections },
+      wafSyncCpu: { ...stats.wafSyncCpu, buckets: [...stats.wafSyncCpu.buckets] },
       bufferedBodyBytes,
       largeBodyBufferActive,
       largeBodyBufferWaiters: largeBodyWaiters.length,

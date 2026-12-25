@@ -104,7 +104,8 @@ function eventPayload(service, report) {
     anomalyDetected: report.anomalyDetected === true,
     confirmedRuleIds: Array.isArray(report.confirmedRuleIds)
       ? report.confirmedRuleIds.map((id) => String(id).replace(/^seclang-/, ""))
-        .filter((id) => /^\d{1,12}$/.test(id)).slice(0, 8)
+        .filter((id) => /^\d{1,12}$/.test(id) || /^stream-libinjection-(?:sqli|xss)$/.test(id) ||
+          /^edge-partial-(?:protocol-nul|lfi-path|restricted-file|sensitive-file|rce-command|ssrf-metadata|ssrf-loopback|php-wrapper|java-jndi|node-exec)$/.test(id)).slice(0, 8)
       : [],
     ...(report.suggestedPolicy && report.suggestedPolicy.routeId === report.routeId &&
       EVIDENCE_ID.test(report.suggestedPolicy.evidenceId || "") ? {

@@ -263,7 +263,37 @@ function compilerError(message, statement) {
         rule: statement.args?.[2]?.match(/id:(\d+)/)?.[1],
     };
 }
-function compileSelector(text, regexBackend, requiredLiteralMatcherPlan, cache) {
+function compileDeferredFastRegex(source, phraseFiles, requiredLiteralMatcherPlan) {
+    const binding = requiredLiteralMatcherPlan?.bindings?.get(source);
+    let compiled;
+    let attempted = false;
+    const fastRegex = {
+        usesHelpers: true,
+        planSource: source,
+        ...(binding
+            ? {
+                requiredLiteralIds: binding.ids,
+                ...(binding.groupIds ? { requiredLiteralGroupIds: binding.groupIds } : {}),
+                ...(binding.alternativeIds ? { requiredLiteralAlternativeIds: binding.alternativeIds } : {}),
+            }
+            : {}),
+        test(value, helpers) {
+            if (!attempted) {
+                const localPlan = binding ? { bindings: new Map([[source, binding]]) } : undefined;
+                compiled = compileFastRegex(source, phraseFiles, localPlan);
+                attempted = true;
+            }
+            return compiled ? compiled.test(value, helpers) : true;
+        },
+        releaseLiteralPlan() {
+            compiled?.releaseLiteralPlan?.();
+            compiled = undefined;
+            attempted = false;
+        },
+    };
+    return fastRegex;
+}
+function compileSelector(text, regexBackend, requiredLiteralMatcherPlan, cache, lazyFastRegex = false) {
     const cached = cache?.get(text);
     if (cached)
         return cached;
@@ -311,7 +341,9 @@ function compileSelector(text, regexBackend, requiredLiteralMatcherPlan, cache) 
                 throw new Error("Regex selectors require the PCRE2 backend");
             const pattern = `(?i)${key.slice(1, -1)}`;
             keyRegex = regexBackend.compile(pattern);
-            keyFastRegex = compileFastRegex(pattern, undefined, requiredLiteralMatcherPlan);
+            keyFastRegex = lazyFastRegex
+                ? compileDeferredFastRegex(pattern, undefined, requiredLiteralMatcherPlan)
+                : compileFastRegex(pattern, undefined, requiredLiteralMatcherPlan);
         }
         selectors.push({
             negative,
@@ -328,7 +360,7 @@ function compileSelector(text, regexBackend, requiredLiteralMatcherPlan, cache) 
     cache?.set(text, selectors);
     return selectors;
 }
-function compileOperator(text, phraseFiles, regexBackend, detectors, fileName, requiredLiteralMatcherPlan, cache) {
+function compileOperator(text, phraseFiles, regexBackend, detectors, fileName, requiredLiteralMatcherPlan, cache, lazyFastRegex = false) {
     const cacheKey = `${fileName ?? "main.conf"}\0${text}`;
     const cached = cache?.get(cacheKey);
     if (cached)
@@ -351,7 +383,9 @@ function compileOperator(text, phraseFiles, regexBackend, detectors, fileName, r
     }
     let regex;
     const fastRegex = op === "rx" && !dynamic
-        ? compileFastRegex(operand, phraseFiles, requiredLiteralMatcherPlan)
+        ? lazyFastRegex
+            ? compileDeferredFastRegex(operand, phraseFiles, requiredLiteralMatcherPlan)
+            : compileFastRegex(operand, phraseFiles, requiredLiteralMatcherPlan)
         : undefined;
     if (op === "rx" && !regexBackend)
         throw new Error("Regex operators require the PCRE2 backend");
@@ -588,7 +622,7 @@ function compileActionSet(actions) {
     });
     return data;
 }
-export function compileSecLang(source, { phraseFiles = {}, strict = false, lazyRegex = false, regexBackend, detectors, precompiledStatements, requiredLiteralMatcherPlan, releaseLiteralPlans = false, fileName, files, requestBodyLimit = 2 * 1024 * 1024, now = Date.now, } = {}) {
+export function compileSecLang(source, { phraseFiles = {}, strict = false, lazyRegex = false, lazyFastRegex = false, regexBackend, detectors, precompiledStatements, requiredLiteralMatcherPlan, releaseLiteralPlans = false, fileName, files, requestBodyLimit = 2 * 1024 * 1024, now = Date.now, } = {}) {
     if (!Number.isSafeInteger(requestBodyLimit) ||
         requestBodyLimit < 0 ||
         requestBodyLimit > 16_777_216)
@@ -774,7 +808,7 @@ export function compileSecLang(source, { phraseFiles = {}, strict = false, lazyR
                 if (stmt.args.length !== 2 || !/^\d+$/.test(stmt.args[0]))
                     throw new Error("Malformed SecRuleUpdateTargetById");
                 // Exclusion-only target lists are valid updates, unlike standalone rule selectors.
-                const targets = compileSelector(`TX|${stmt.args[1]}`, regexBackend, requiredLiteralMatcherPlan, selectorCache).slice(1);
+                const targets = compileSelector(`TX|${stmt.args[1]}`, regexBackend, requiredLiteralMatcherPlan, selectorCache, lazyFastRegex).slice(1);
                 targetUpdates.push({ id: stmt.args[0], targets, statement: stmt });
             }
             catch (error) {
@@ -795,10 +829,10 @@ export function compileSecLang(source, { phraseFiles = {}, strict = false, lazyR
         try {
             const isAction = stmt.directive === "SecAction";
             const [selectorsText, operatorText, actionText = ""] = stmt.args;
-            const selectors = isAction ? [] : compileSelector(selectorsText, regexBackend, requiredLiteralMatcherPlan, selectorCache);
+            const selectors = isAction ? [] : compileSelector(selectorsText, regexBackend, requiredLiteralMatcherPlan, selectorCache, lazyFastRegex);
             const operator = isAction
                 ? undefined
-                : compileOperator(operatorText, phraseFiles, regexBackend, detectors, stmt.file, requiredLiteralMatcherPlan, operatorCache);
+                : compileOperator(operatorText, phraseFiles, regexBackend, detectors, stmt.file, requiredLiteralMatcherPlan, operatorCache, lazyFastRegex);
             const explicit = parseActions(isAction ? selectorsText : actionText);
             if (isAction &&
                 (explicit.some(({ name }) => name === "chain" || name === "capture") ||
@@ -832,7 +866,7 @@ export function compileSecLang(source, { phraseFiles = {}, strict = false, lazyR
                 if (control.option.startsWith("ruleremovetarget")) {
                     const [filter, target] = control.value.split(";");
                     control.filter = filter;
-                    control.selectors = compileSelector(`TX|!${target.replace(/^!/, "")}`, regexBackend, requiredLiteralMatcherPlan, selectorCache).slice(1);
+                    control.selectors = compileSelector(`TX|!${target.replace(/^!/, "")}`, regexBackend, requiredLiteralMatcherPlan, selectorCache, lazyFastRegex).slice(1);
                 }
             }
             if (actions.decision === "block") {
