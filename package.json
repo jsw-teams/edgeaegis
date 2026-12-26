@@ -1,6 +1,6 @@
 {
   "name": "edgeaegis",
-  "version": "2026.12.60",
+  "version": "2026.12.61",
   "description": "Edge firewall and reverse proxy with the complete native SecLang and OWASP CRS engine.",
   "license": "Apache-2.0",
   "repository": {
@@ -124,10 +124,11 @@
     "test:security": "node tools/verify-security-mechanisms.mjs",
     "test:body-stream": "node tools/verify-large-body-buffering.mjs",
     "test:encrypted-cache": "node tools/verify-encrypted-cache.mjs",
+    "test:proxy-cache": "node tools/verify-proxy-cache.mjs",
     "rules:sync": "npm run build:crs && node tools/sync-native-seclang.mjs && npm run build:crs",
     "cve:sync": "node tools/sync-cve-patches.mjs",
     "audit:runtime": "node tools/audit-runtime-dependencies.mjs",
-    "test": "npm run audit:runtime && npm run test:adaptive && npm run test:function-runtime && npm run test:encrypted-cache && npm run test:upstream-waf && npm run test:firewall-modules && npm run test:waf-api && npm run build:crs && npm run test:regex && npm run test:regex-alternatives && npm run test:base64 && npm run test:form && npm run test:ip-groups && npm run test:security && npm run test:body-stream && npm run test:crs && npm run test:crs-context && npm run test:crs-feature",
+    "test": "npm run audit:runtime && npm run test:adaptive && npm run test:function-runtime && npm run test:encrypted-cache && npm run test:proxy-cache && npm run test:upstream-waf && npm run test:firewall-modules && npm run test:waf-api && npm run build:crs && npm run test:regex && npm run test:regex-alternatives && npm run test:base64 && npm run test:form && npm run test:ip-groups && npm run test:security && npm run test:body-stream && npm run test:crs && npm run test:crs-context && npm run test:crs-feature",
     "test:regex": "node tools/verify-regex-prefilter.mjs",
     "test:regex-alternatives": "node tools/verify-regex-alternatives.mjs",
     "test:crs-context": "node tools/verify-crs-context-lifetime.mjs",

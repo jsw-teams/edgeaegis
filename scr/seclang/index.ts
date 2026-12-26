@@ -152,6 +152,13 @@ const MUTABLE_SELECTOR_COLLECTIONS = new Set([
   "MATCHED_VAR_NAME",
   "MATCHED_VARS",
 ]);
+const IMMUTABLE_REQUEST_SELECTORS = new Set([
+  "REQUEST_METHOD", "REQUEST_URI", "REQUEST_URI_RAW", "REQUEST_FILENAME", "REQUEST_BASENAME",
+  "REQUEST_PROTOCOL", "REQUEST_LINE", "REMOTE_ADDR", "UNIQUE_ID", "REQUEST_HEADERS",
+  "REQUEST_HEADERS_NAMES", "REQUEST_COOKIES", "REQUEST_COOKIES_NAMES", "ARGS_GET",
+  "ARGS_GET_NAMES", "REQUEST_BODY_LENGTH", "RESPONSE_STATUS", "RESPONSE_HEADERS",
+  "RESPONSE_HEADERS_NAMES",
+]);
 const selectorSignatureCache = new WeakMap();
 const cacheableSelectorLists = new WeakSet();
 const selectorListsWithExclusions = new WeakSet();
@@ -1289,6 +1296,12 @@ function values(selector, request, tx, phase, context = {}) {
       ? entries
       : entries.filter(([key]) => selectorKeyMatches(selector, key, context));
   }
+  const rawValues = context.executionCache?.rawValues;
+  const cacheKey = IMMUTABLE_REQUEST_SELECTORS.has(selector.name)
+    ? selectorCacheStateKey(phase, context)
+    : undefined;
+  const selectorValues = cacheKey === undefined ? undefined : rawValues?.get(selector);
+  if (selectorValues?.has(cacheKey)) return selectorValues.get(cacheKey);
   context.headers ??=
     request.headers && typeof request.headers.entries === "function"
       ? request.headers
@@ -1583,6 +1596,11 @@ function values(selector, request, tx, phase, context = {}) {
     entries = entries.filter(([k]) => selectorKeyMatches(selector, k, context));
   if (!BYTE_COLLECTIONS.has(selector.name) && selector.name !== "RESPONSE_HEADERS")
     entries = entries.map(([key, value]) => [key, utf8Bytes(String(value))]);
+  if (cacheKey !== undefined && rawValues) {
+    const valuesByState = selectorValues ?? new Map();
+    valuesByState.set(cacheKey, entries);
+    if (!selectorValues) rawValues.set(selector, valuesByState);
+  }
   return entries;
 }
 function selectorKeyMatches(selector, key, context) {
@@ -2535,6 +2553,7 @@ export function executeSecLang(
   context.executionCache = {
     requestBodyText: undefined,
     responseBodyText: undefined,
+    rawValues: new WeakMap(),
     regexResults: new WeakMap(),
     regexResultHistoryEntries: 0,
     regexResultHistoryCharacters: 0,

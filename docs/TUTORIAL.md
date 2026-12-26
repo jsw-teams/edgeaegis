@@ -113,7 +113,7 @@ proxy: {
 
 `adaptiveProtection` 默认自动按 60 分钟建立每路由基线，计算请求速率中位数/MAD 异常阈值，并按成功客户端速率 P95 生成令牌桶；路由 ID 自动生成，无需手工添加或切换模式。训练达到默认的 10 分钟、100 个正常请求和 10 个客户端后，L0 自动执行学习出的限流，且已确认的本地特征检查先运行。经配置的上游 WAF API 接收聚合报告并可返回有界、短期的 L0 策略；所有部署共用同一算法和执行路径。完整算法、策略字段及反代映射见 [自适应防护说明](ADAPTIVE-PROTECTION.md)。
 
-云端适配器不会在 isolate 中加载整张 CRS 规则图。URI 与请求头做低成本筛选；SQLi/XSS 候选再交给 libinjection 深检。正文按流读取，深检最多 64 Ki 字符，轻量签名最多 128 KiB，超出预算的数据继续进入业务函数；二进制或编码正文跳过文本扫描。这个档位是部分 CRS 覆盖，不是完整 CRS 规则或响应阶段检查。平台 CPU 必须在目标运行时压测确认，不能用本地 Node/Windows 结果替代。
+云端适配器与 Node.js 加载并执行同一份 SecLang/CRS 规则图：请求阶段 1/2，响应阶段 3/4/5。保守字面量索引用于跳过确定不匹配的规则。小型且受支持的结构化请求体执行完整 CRS 正文规则；大正文使用有界流式检测器，原始流继续进入业务函数，避免整份正文进入 isolate 内存。运行统计会区分这两种请求体路径。平台 CPU 必须在目标运行时压测确认，不能用本地 Node/Windows 结果替代。
 
 ## 第五步：运行平台共享特征适配器
 
@@ -128,7 +128,7 @@ waf: {
 }
 ```
 
-使用 `npm run build:cloudflare`、`npm run build:netlify`、`npm run build:vercel`、`npm run build:esa` 或 `npm run build:edgeone` 生成对应平台入口。各云平台入口加载同一个特征引擎；完整 CRS 更新仍通过 `npm run rules:sync` 验证，特征检查会核实 942100 和 941100 的 libinjection 定义。
+使用 `npm run build:cloudflare`、`npm run build:netlify`、`npm run build:vercel`、`npm run build:esa` 或 `npm run build:edgeone` 生成对应平台入口。各云平台入口加载相同的完整 CRS 引擎；`npm run rules:sync` 会验证并更新共享规则包及编译索引。
 
 ## 第六步：添加自己的同运行时业务函数
 

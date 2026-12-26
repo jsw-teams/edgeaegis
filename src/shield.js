@@ -23,6 +23,7 @@ const NOOP = () => {};
 const NATIVE_RULE_ID = /^seclang-\d{1,12}$/;
 const PARTIAL_CRS_SIGNAL_ID = /^edge-partial-(?:sqli-union-select|protocol-nul|lfi-path|restricted-file|sensitive-file|rce-command|ssrf-metadata|ssrf-loopback|php-wrapper|java-jndi|node-exec)$/;
 const STREAM_INSPECTION_THRESHOLD_BYTES = 256 * 1024;
+const UNKNOWN_BODY_STREAM_OPT_IN_BYTES = 1024 * 1024;
 
 function createStreamInspectedRequest(request, maxBytes, scanner, enforce) {
   if (!request.body) throw new TypeError("stream inspection requires a request body");
@@ -361,6 +362,8 @@ export function createShield(config = {}, runtime = {}) {
     queuedRequests: 0,
     queueTimeouts: 0,
     crsPartialRequests: 0,
+    crsCompleteRequests: 0,
+    streamBodyPartialRequests: 0,
     featureProfileRequests: 0,
     streamingInspectionRequests: 0,
     streamingInspectionBytes: 0,
@@ -1111,14 +1114,13 @@ export function createShield(config = {}, runtime = {}) {
         // Check URI and headers before consuming an upload stream. A confirmed
         // high-confidence signal can terminate a malicious upload without
         // allocating its body; remaining content uses the bounded feature path.
-        let hit = measureWafSync(() => {
-          featureScanner = wafInspector?.createRequestScanner?.(request, { stopOnHit: waf.mode === "block" });
-          return wafInspector?.inspectHeaders?.({
+        let hit = inspectRequestBody
+          ? measureWafSync(() => wafInspector?.inspectHeaders?.({
             request,
             clientIp,
             inspectBody: waf.inspectBody,
-          }) ?? null;
-        });
+          }) ?? null)
+          : null;
         if (!hit && inspectRequestBody) {
           const lightInspectionLimit = wafInspector ? routeMaxBodyBytes : Math.min(routeMaxBodyBytes, waf.maxInspectBodyBytes);
           const declaredLength = Number(request.headers.get("content-length"));
@@ -1128,18 +1130,21 @@ export function createShield(config = {}, runtime = {}) {
           }
           const contentType = (request.headers.get("content-type") || "").toLowerCase();
           const declaredKnown = contentLengthHeader !== null && Number.isSafeInteger(declaredLength) && declaredLength >= 0;
+          // Unknown-length bodies under the default 1 MiB route budget are
+          // buffered once so small API forms/JSON receive complete CRS body
+          // rules. Opted-in multi-megabyte uploads and multipart streams stay
+          // incremental and never build a request-sized Worker buffer.
           const streamBody = Boolean(wafInspector && request.body && !keepBodyForResponseInspection &&
             !hasCrsCustomBodyRules && !virtualPatchEngine.requiresBody &&
             ((declaredKnown && declaredLength > STREAM_INSPECTION_THRESHOLD_BYTES) ||
-              (!declaredKnown && (routeMaxBodyBytes > STREAM_INSPECTION_THRESHOLD_BYTES || contentType.startsWith("multipart/")))));
+              (!declaredKnown && (routeMaxBodyBytes > UNKNOWN_BODY_STREAM_OPT_IN_BYTES || contentType.startsWith("multipart/")))));
           if (streamBody) {
-            const scanner = featureScanner || createRequestFeatureScannerForRequest(request, {
+            featureScanner = createRequestFeatureScannerForRequest(request, {
               inspectInjectionText: (text) => wafInspector.inspectInjectionText?.(text),
               stopOnHit: waf.mode === "block",
             });
-            streamInspection = createStreamInspectedRequest(request, lightInspectionLimit, scanner, waf.mode === "block");
+            streamInspection = createStreamInspectedRequest(request, lightInspectionLimit, featureScanner, waf.mode === "block");
             dispatchRequest = streamInspection.request;
-            featureProfile = scanner.snapshot();
             stats.streamingInspectionRequests += 1;
           } else {
             const buffered = await readBoundedBody(request, lightInspectionLimit, contentLengthHeader);
@@ -1152,24 +1157,16 @@ export function createShield(config = {}, runtime = {}) {
             }
             bodyBytes = buffered.bytes;
             releaseBodyReservation = buffered.release;
-            if (featureScanner && bodyBytes.byteLength) featureScanner.write(bodyBytes);
             if (!wafInspector) bodyText = UTF8_DECODER.decode(bodyBytes);
           }
         }
 
-        if (wafInspector) {
-          featureProfile ||= measureWafSync(() => featureScanner
-            ? (streamInspection ? featureScanner.snapshot() : featureScanner.finish())
-            : requestFeatureFamilies(request, bodyBytes,
-              (text) => wafInspector.inspectInjectionText?.(text), waf.mode === "block"));
+        if (wafInspector && streamInspection) {
+          featureProfile = featureScanner.snapshot();
           stats.featureProfileRequests += 1;
           stats.crsPartialRequests += 1;
+          stats.streamBodyPartialRequests += 1;
           stats.featureDetectorFailures += featureProfile.detectorFailures;
-          if (!streamInspection) {
-            for (const family of featureProfile.families) {
-              if (Object.hasOwn(stats.featureFamilySelections, family)) stats.featureFamilySelections[family] += 1;
-            }
-          }
           if (!hit && featureProfile.hits.length) {
             const streamHit = featureProfile.hits[0];
             hit = { rule: { id: streamHit.id }, target: "request", status: 403 };
@@ -1222,7 +1219,6 @@ export function createShield(config = {}, runtime = {}) {
               clientIp,
               inspectBody: !streamInspection,
               ...(featureProfile ? { featureProfile } : {}),
-              ...(featureProfile ? { ruleFamilies: featureProfile.families } : {}),
             }
           : {
               pathname: url.pathname,
@@ -1236,9 +1232,14 @@ export function createShield(config = {}, runtime = {}) {
                 ? Array.from(request.headers, ([name, value]) => name + ": " + value).join("\n")
                 : undefined
             };
-        if (!hit) hit = wafInspector
-          ? measureWafSync(() => wafInspector.inspect(inspection))
-          : waf.inspect(inspection);
+        if (!hit) {
+          if (wafInspector?.stats?.inspectionTier === "complete-crs" &&
+              (!hasBody || (inspectRequestBody && !streamInspection)))
+            stats.crsCompleteRequests += 1;
+          hit = wafInspector
+            ? measureWafSync(() => wafInspector.inspect(inspection))
+            : waf.inspect(inspection);
+        }
         const confirmedInbound = Boolean(wafInspector && hit && !rateLimitExempt && waf.mode === "block" &&
           (hit.status ?? 403) === 403 &&
           (NATIVE_RULE_ID.test(hit.rule.id) || /^stream-libinjection-(?:sqli|xss)$/.test(hit.rule.id) ||
@@ -1275,7 +1276,8 @@ export function createShield(config = {}, runtime = {}) {
             confirmedInbound,
             target: hit.target,
             category,
-            inspectionTier: featureProfile ? "selected-crs-signals" : "crs",
+            inspectionTier: wafInspector?.stats?.inspectionTier ?? (featureProfile ? "stream-feature" : "crs"),
+            ...(streamInspection ? { bodyInspectionTier: "bounded-stream-feature" } : {}),
             ...(featureProfile ? {
               families: featureProfile.families,
               deepScanComplete: featureProfile.completeDeepScan,

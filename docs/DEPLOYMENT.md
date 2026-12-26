@@ -2,7 +2,7 @@
 
 [English README](../README.md) | [简体中文 README](../README.zh-CN.md)
 
-Cloudflare, ESA, EdgeOne, Vercel, and Netlify share the bounded feature-selected CRS edge profile. It uses precise partial matches and libinjection for selected SQLi/XSS candidates instead of loading or traversing the complete CRS rule graph per request. The complete native SecLang/OWASP CRS engine remains available to local and Node.js tooling. Runtime third-party dependencies are forbidden (`npm run audit:runtime`).
+Cloudflare, ESA, EdgeOne, Vercel, Netlify, and Node.js share the complete SecLang/OWASP CRS engine and pinned rule bundle. Requests execute phases 1/2 and inspected responses execute phases 3/4/5. Literal prefilters skip only rules that cannot match their required input. Large request bodies use bounded streaming detection while preserving the original stream; small supported request bodies go through the complete CRS body rules. Runtime third-party dependencies are forbidden (`npm run audit:runtime`).
 
 ## Requirements
 

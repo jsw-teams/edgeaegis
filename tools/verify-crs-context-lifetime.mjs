@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createCrsWaf } from "../src/crs-engine.js";
+import { literalPrefilterMatcherPlan } from "../scr/seclang/prefilter-plans.js";
 import { requestFeatureFamilies } from "../src/request-features.js";
 
 const root = resolve(fileURLToPath(new URL("../", import.meta.url)));
@@ -45,6 +46,8 @@ assert.equal(byteBackedProgram.inspectHeaders({
 byteBackedProgram.dispose();
 
 const fullCrs = await createCrsWaf(bundle, modules);
+const matcherBindingCount = literalPrefilterMatcherPlan.bindings.size;
+assert.ok(matcherBindingCount > 0, "the shared CRS matcher bindings must stay available to other inspectors");
 assert.equal(fullCrs.stats.responseRequiresRequestBody, false,
   "the complete upstream CRS response rules do not require buffered request bodies");
 
@@ -85,6 +88,15 @@ const phase1Attack = fullCrs.inspectHeaders({ request: attack, clientIp: "192.0.
 assert.ok(phase1Attack || fullCrs.inspect({ request: attack, clientIp: "192.0.2.4", inspectBody: false }),
   "split phase 1 and phase 2 execution must still block XSS");
 fullCrs.dispose();
+
+const secondFullCrs = await createCrsWaf(bundle, modules);
+assert.equal(literalPrefilterMatcherPlan.bindings.size, matcherBindingCount,
+  "building one inspector must not erase the shared precomputed matcher bindings");
+const secondAttack = new Request("https://example.test/?q=%3Cscript%3Ealert(1)%3C/script%3E");
+assert.ok(secondFullCrs.inspectHeaders({ request: secondAttack, clientIp: "192.0.2.4", inspectBody: false }) ||
+  secondFullCrs.inspect({ request: secondAttack, clientIp: "192.0.2.4", inspectBody: false }),
+"a second inspector must retain full CRS blocking after matcher reuse");
+secondFullCrs.dispose();
 
 const phase1Bundle = {
   version: 1,

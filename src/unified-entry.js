@@ -49,7 +49,7 @@ function genericUnavailable(request, headers) {
 
 /**
  * Single request entry for every provider. It compiles only route metadata at
- * isolate startup and loads the shared selected-signal CRS inspector after an actual route match.
+ * isolate startup and loads the complete shared CRS inspector after an actual route match.
  */
 export function createUnifiedEntry({
   loadCrsInspector,

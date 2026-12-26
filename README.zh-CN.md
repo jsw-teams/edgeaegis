@@ -2,7 +2,7 @@
 
 **简体中文** | [English](README.md)
 
-EdgeAegis 是零运行时第三方依赖的跨平台 Fetch API 应用防火墙与反向代理。云平台适配器共用轻量化特征选取 CRS 引擎；完整自主 SecLang / OWASP CRS 引擎保留给本地和 Node 工具。
+EdgeAegis 是零运行时第三方依赖的跨平台 Fetch API 应用防火墙与反向代理。云平台适配器与 Node.js 共用完整 SecLang / OWASP CRS 引擎、规则包及请求/响应阶段逻辑。保守字面量预筛只会在规则所需输入不存在时跳过规则，不会缩减规则家族。
 
 ## 环境要求
 
@@ -28,7 +28,7 @@ EdgeAegis 是零运行时第三方依赖的跨平台 Fetch API 应用防火墙�
    - 基于 Web Crypto HMAC-SHA256 生成短时签名挑战 token，支持 nonce 防重放、密钥轮换（`activeKeyId` + `keys`）及会话/用途/范围绑定。
    - 区分浏览器挑战流与 API 客户端签名流（`x-edgeaegis-ts`、`x-edgeaegis-nonce`、`x-edgeaegis-sig`）。
    - 提供 `nonJsPolicy`（`allow_observe`、`fallback_rate_limit`、`block`）与 `allowMachineClients` 配置。
-   - 挑战通过仅适度缓解风险分并刷新 TTL，**绝不跳过 CRS 特征检测**。
+   - 挑战通过仅适度缓解风险分并刷新 TTL，**绝不跳过 CRS 检查**。
    - 浏览器挑战还必须提交 SHA-256 工作量证明（`browserWorkBits` 为 12–24，默认 12）。仅回传签名 Token 不能通过：客户端需同时传入 `x-edgeaegis-challenge` 和 `x-edgeaegis-proof`，使 `SHA256(token:proof)` 满足前导零位要求。此方式提高自动化成本，**不等于证明真人身份**。跨节点防重放存储必须实现原子 `replayStore.consumeIfAbsent(nonce, expiresAt)`。
 
 4. **CVE 虚拟补丁与自动规则更新（`src/virtual-patch.js`、`tools/sync-cve-patches.mjs`）**
@@ -43,13 +43,12 @@ EdgeAegis 是零运行时第三方依赖的跨平台 Fetch API 应用防火墙�
    - 支持节点 HMAC-SHA256 鉴权、来源声誉、多源交叉验证（`minSourcesForBlock`）、过期/吊销与优雅离线降级。
    - 附带可自托管的零依赖 Node.js 情报交换服务（`src/intel-server.js`）。
 
-6. **共享轻量 CRS 特征引擎（`src/crs-feature-engine.js`、`src/request-features.js`）**
-   - Cloudflare、ESA、EdgeOne、Netlify、Vercel 使用同一请求引擎。云函数 isolate 不编译或加载 806 条 SecLang 规则图和 PCRE2。
-   - URI 与请求头先做低成本候选提取。SQLi、XSS 候选由 CRS 942100、941100 使用的同款 libinjection 检测器精准确认；其他家族只有高置信补充签名会拦截，未确认的特征只供 L2 关联学习。
-   - 请求体增量读取：SQLi/XSS 深检上限为 64 Ki 字符，轻量签名扫描上限为 128 KiB，超过预算的内容继续交给业务函数。二进制或编码正文跳过文本扫描，学习事件不保留原始请求体。这是有意采用的部分 CRS 覆盖，不宣称完整 CRS 规则或响应阶段覆盖。
-   - 完整 SecLang 编译器保留给本地/Node 工具和上游验证。特征配置校验会确认上游更新仍包含 CRS 942100 与 941100 及对应 libinjection 操作符。
-   - 反代最多缓存 128 项明确允许 `public` 的小型文本/JSON GET 响应，总计 256 KiB、每项 8 KiB、最长 30 秒；带 Cookie、Authorization、Vary 或条件请求绕过缓存。缓存命中仍经过共享请求特征引擎，可减少回源计费，但不减少平台入口请求计费。
-   - `tools/build-esa.mjs` 输出结构化包体积、WASM 模块尺寸及 4 MB 软限制 / 5 MB 平台硬限制余量。
+6. **共享 CRS 执行与有界流式检查（`src/crs-edge.js`、`src/crs-engine.js`、`src/shield.js`）**
+   - Cloudflare、ESA、EdgeOne、Netlify、Vercel 与 Node.js 使用同一份固定版本 SecLang 规则包和可执行规则图。共享引擎执行请求阶段 1/2 与响应阶段 3/4/5。
+   - 编译后的字面量索引只在规则所需字面量不存在时避开 PCRE 运算；完整规则仍使用 PCRE2 与 libinjection，检测器在 isolate 内复用。上传正文读取前先检查 URI 与请求头，确认恶意后可提前终止。
+   - 小型及受支持的结构化请求体执行完整 CRS 正文规则。大请求体使用有界流式检测器，原始字节继续流入业务函数；响应阶段仍经过 CRS 检查。运行统计会区分完整 CRS 请求和使用有界流式请求体检测的请求。学习事件不保留请求体。
+   - 反代 Worker 内存缓存最多保存 128 项明确允许 `public` 的小型文本/JSON GET 响应，总计 256 KiB、每项 8 KiB、最长 30 秒；Cookie、Authorization、Vary 及所有条件请求绕过。缓存命中仍先经过共享 WAF 请求路径，可减少回源请求与计费，不减少平台入口请求计费。大静态文件与图片通过平台 Cache API 流式写入边缘存储，与 Worker heap 分离；只有实际命中边缘缓存才返回 `x-edgeaegis-cache: HIT`。
+   - ESA 构建验证完整共享运行时入口，并输出完整 CRS 与 WASM 包的准确体积。
 
 ## 部署方式
 
@@ -60,7 +59,7 @@ npm test
 git push origin HEAD:main
 ```
 
-推送 `main` 后，发布工作流会验证受支持的 Node 版本，并将新版本发布到 npm。应用仓库随后更新共享包版本、运行自身检查，再通过仓库已连接的 GitHub 部署工作流推送 `main`。Cloudflare、ESA、EdgeOne、Vercel、Netlify 共用相同的 CRS 特征引擎、L0/L1/L2 模块及策略配置；本地和 Node 工具保留完整 SecLang 引擎。宿主入口只提供可信请求元数据与运行上下文。
+推送 `main` 后，发布工作流会验证受支持的 Node 版本，并将新版本发布到 npm。应用仓库随后更新共享包版本、运行自身检查，再通过仓库已连接的 GitHub 部署工作流推送 `main`。Cloudflare、ESA、EdgeOne、Vercel、Netlify 与 Node.js 共用相同的 CRS 引擎、L0/L1/L2 模块及策略配置。宿主入口只提供可信请求元数据与运行上下文。
 
 首次连接托管平台及可信客户端 IP 来源见[部署文档](docs/DEPLOYMENT.md)。
 
@@ -71,7 +70,7 @@ git push origin HEAD:main
 | `npm run audit:runtime` | 校验零运行时第三方依赖 |
 | `npm run test:security` | 校验自适应风险、挑战、虚拟补丁、共享情报及 shield 集成 |
 | `npm run test:body-stream` | 校验大请求分块读取、特征检查、原字节回放和并发公平调度 |
-| `npm run test:crs-feature` | 校验选定 CRS 特征命中与轻量边缘检测 |
+| `npm run test:crs-feature` | 校验有界流式检测与关联使用的独立特征检测器 |
 | `npm run test:ip-groups` | 校验 CIDR IP 组匹配 |
 | `npm run test` | 执行依赖审计、CRS 编译及全量测试 |
 | `npm run rules:sync` | 拉取、校验、编译最新 OWASP CRS 规则并重新生成共享匹配计划 |

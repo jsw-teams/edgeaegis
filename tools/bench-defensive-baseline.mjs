@@ -45,8 +45,12 @@ async function main(which, perBatch, batches) {
   const [pcre2Module, injectionModule] = await Promise.all([WebAssembly.compile(pcre2), WebAssembly.compile(injection)]);
   cold.wasmCompile = elapsed(t);
   t = point();
-  const inspector = await createCrsWaf(bundle, { pcre2Module, injectionModule });
+  const inspector = await createCrsWaf(bundle, { pcre2Module, injectionModule, bundleVerifiedAtBuild: true });
   cold.crsInitialize = elapsed(t);
+  t = point();
+  const secondInspector = await createCrsWaf(bundle, { pcre2Module, injectionModule, bundleVerifiedAtBuild: true });
+  cold.secondCrsInitialize = elapsed(t);
+  secondInspector.dispose();
   const inventory = {
     format: bundle.format,
     files: Object.keys(bundle.files).length,

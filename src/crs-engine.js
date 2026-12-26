@@ -350,7 +350,6 @@ export async function createCrsWaf(
     regexBackend: lazyRegexBackend,
     detectors: lazyDetectors,
   });
-  if (requiredLiteralMatcherPlan) literalPrefilterMatcherPlan.bindings.clear();
   const contexts = new WeakMap();
   // The compiled phase index is already built during SecLang compilation.
   // Check the relevant phase buckets directly rather than scanning every rule.
@@ -524,6 +523,9 @@ export async function createCrsWaf(
       get sourceRules() { return program.sourceRules; },
       get executableRules() { return program.supportedRules; },
       responseRequiresRequestBody,
+      inspectionTier: "complete-crs",
+      requestPhases: Object.freeze([1, 2]),
+      responsePhases: Object.freeze([3, 4, 5]),
     },
   };
   return inspector;

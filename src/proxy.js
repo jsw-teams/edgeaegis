@@ -16,6 +16,17 @@ const CACHE_MAX_ENTRIES = 128;
 const CACHE_MAX_BYTES = 256 * 1024;
 const CACHE_MAX_ENTRY_BYTES = 8 * 1024;
 const CACHE_MAX_AGE_MS = 30_000;
+const CONDITIONAL_REQUEST_HEADERS = Object.freeze([
+  "if-match",
+  "if-none-match",
+  "if-modified-since",
+  "if-unmodified-since",
+  "if-range",
+]);
+
+function hasConditionalRequest(request) {
+  return CONDITIONAL_REQUEST_HEADERS.some((name) => request.headers.has(name));
+}
 
 function connectionTokens(headers) {
   return new Set((headers.get("connection") || "")
@@ -110,7 +121,7 @@ function publicCacheRequest(request) {
   const directives = request.headers.get("cache-control") || "";
   return request.method === "GET" && !request.body && !request.headers.has("authorization") &&
     !request.headers.has("cookie") && !request.headers.has("range") &&
-    !request.headers.has("if-none-match") && !request.headers.has("if-modified-since") &&
+    !request.headers.has("vary") && !hasConditionalRequest(request) &&
     !/(?:^|,)\s*(?:no-cache|no-store)\b/i.test(directives) &&
     !/(?:^|,)\s*max-age\s*=\s*0\b/i.test(directives) &&
     !/\bno-cache\b/i.test(request.headers.get("pragma") || "");
@@ -118,8 +129,8 @@ function publicCacheRequest(request) {
 
 function publicCacheLifetime(request, response) {
   if (request.method !== "GET" || request.body || request.headers.has("authorization") ||
-      request.headers.has("cookie") || request.headers.has("range") ||
-      request.headers.has("if-none-match") || request.headers.has("if-modified-since") ||
+      request.headers.has("cookie") || request.headers.has("range") || request.headers.has("vary") ||
+      hasConditionalRequest(request) ||
       /(?:^|,)\s*(?:no-cache|no-store)\b/i.test(request.headers.get("cache-control") || "") ||
       response.status !== 200 || response.headers.has("set-cookie") || response.headers.has("vary")) return 0;
   const type = (response.headers.get("content-type") || "").toLowerCase();
@@ -399,6 +410,8 @@ export function createProxyHandler({
     const initialAge = Number(headers.get("age") || 0);
     headers.set("age", String((Number.isSafeInteger(initialAge) && initialAge > 0 ? initialAge : 0) +
       Math.floor((now - entry.storedAt) / 1000)));
+    headers.set("cache-status", "EdgeAegis; hit");
+    headers.set("x-edgeaegis-cache", "HIT");
     return new Response(entry.bytes, { status: 200, headers });
   }
 
@@ -429,7 +442,10 @@ export function createProxyHandler({
     });
     cacheStats.bytes += bytes.byteLength;
     cacheStats.stores += 1;
-    return response;
+    const headers = new Headers(response.headers);
+    headers.set("cache-status", "EdgeAegis; fwd=uri-miss");
+    headers.set("x-edgeaegis-cache", "MISS");
+    return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
   }
 
   const forwardRequest = async function forwardRequest(request, url, route, bodyBytes, { clientIp = "", requestId } = {}) {

@@ -38,14 +38,25 @@ type TrieNode = {
   outputs: number[];
 };
 
+// Runtime arrays are isolate-local and contain a synchronous scratch buffer.
+// Reuse the same matcher for inspectors built from the same immutable plan so
+// multiple virtual hosts in one isolate do not rebuild the dense DFA tables.
+const matcherByPlan = new WeakMap<RequiredLiteralMatcherPlan, RequiredLiteralMatcher>();
+
 /** Build one conservative matcher shared by every regex literal prefilter in a policy. */
 export function createRequiredLiteralMatcher(
   fastRegexes: FastRegex[],
   precomputedPlan?: RequiredLiteralMatcherPlan,
 ): RequiredLiteralMatcher | undefined {
   if (precomputedPlan && validPlan(precomputedPlan)) {
-    if (attachPrecomputedLiteralIds(fastRegexes, precomputedPlan.bindings))
-      return createMatcher(precomputedPlan);
+    if (attachPrecomputedLiteralIds(fastRegexes, precomputedPlan.bindings)) {
+      let matcher = matcherByPlan.get(precomputedPlan);
+      if (!matcher) {
+        matcher = createMatcher(precomputedPlan);
+        matcherByPlan.set(precomputedPlan, matcher);
+      }
+      return matcher;
+    }
     // A custom rule set can share this module but cannot use a different
     // policy's automaton. Rebuild its exact matcher from the local rules.
   }
