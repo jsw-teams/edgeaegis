@@ -837,7 +837,15 @@ export function createShield(config = {}, runtime = {}) {
       emitEvent({ type: "upstream_error", ip: clientIp, path, status: response.status }, requestContext);
       cancelBody(response.body);
       const safeStatus = response.status === 503 || response.status === 504 ? response.status : 502;
-      return makeErrorResponse(request, safeStatus, "upstream_error");
+      const safe = makeErrorResponse(request, safeStatus, "upstream_error");
+      if (safeStatus === 503) {
+        const retryAfter = response.headers.get("retry-after");
+        const upstreamStatus = response.headers.get("x-edgeaegis-upstream-status");
+        if (retryAfter && /^\d{1,6}$/.test(retryAfter)) safe.headers.set("retry-after", retryAfter);
+        if (upstreamStatus === "598" || upstreamStatus === "599")
+          safe.headers.set("x-edgeaegis-upstream-status", upstreamStatus);
+      }
+      return safe;
     }
     if (adaptiveRouteId && ((response.status >= 200 && response.status < 300) || response.status === 304)) {
       observeAdaptive(adaptiveRouteId, "accepted", undefined, clientIp, runtimeContext);
@@ -1403,7 +1411,10 @@ export function createShield(config = {}, runtime = {}) {
         }
         functionRequest = undefined;
         const streamResponse = finishStreamInspection();
-        if (streamResponse) return streamResponse;
+        if (streamResponse) {
+          cancelBody(res?.body);
+          return streamResponse;
+        }
         if (!keepBodyForResponseInspection) {
           bodyBytes = undefined;
           releaseBodyReservation();
@@ -1415,7 +1426,10 @@ export function createShield(config = {}, runtime = {}) {
       stats.proxied += 1;
       const proxiedRes = await proxy(dispatchRequest, url, route, bodyBytes, { clientIp, requestId });
       const streamResponse = finishStreamInspection();
-      if (streamResponse) return streamResponse;
+      if (streamResponse) {
+        cancelBody(proxiedRes.body);
+        return streamResponse;
+      }
       if (!keepBodyForResponseInspection) {
         bodyBytes = undefined;
         releaseBodyReservation();

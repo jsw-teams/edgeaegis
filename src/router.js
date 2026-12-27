@@ -83,6 +83,15 @@ function normalizeProxy(raw = {}, inherited = {}) {
     if (!Number.isSafeInteger(value) || value < 1 || value > 120000)
       throw new RangeError(`proxy.${name} must be an integer from 1 to 120000`);
   }
+  const maxConcurrentPerOrigin = input.maxConcurrentPerOrigin ?? 16;
+  const maxQueuedPerOrigin = input.maxQueuedPerOrigin ?? 32;
+  const upstreamQueueWaitMs = input.upstreamQueueWaitMs ?? 25;
+  if (!Number.isSafeInteger(maxConcurrentPerOrigin) || maxConcurrentPerOrigin < 1 || maxConcurrentPerOrigin > 2048)
+    throw new RangeError("proxy.maxConcurrentPerOrigin must be an integer from 1 to 2048");
+  if (!Number.isSafeInteger(maxQueuedPerOrigin) || maxQueuedPerOrigin < 0 || maxQueuedPerOrigin > 8192)
+    throw new RangeError("proxy.maxQueuedPerOrigin must be an integer from 0 to 8192");
+  if (!Number.isSafeInteger(upstreamQueueWaitMs) || upstreamQueueWaitMs < 0 || upstreamQueueWaitMs > 5000)
+    throw new RangeError("proxy.upstreamQueueWaitMs must be an integer from 0 to 5000");
   if (input.requestBuffering !== undefined && !["on", "off"].includes(input.requestBuffering))
     throw new TypeError('proxy.requestBuffering must be "on" or "off"');
   if (input.responseBuffering !== undefined && !["on", "off"].includes(input.responseBuffering))
@@ -101,8 +110,11 @@ function normalizeProxy(raw = {}, inherited = {}) {
     connectTimeoutMs: input.connectTimeoutMs ?? 10000,
     sendTimeoutMs: input.sendTimeoutMs ?? 10000,
     readTimeoutMs: input.readTimeoutMs ?? 10000,
-    requestBuffering: input.requestBuffering ?? "on",
+    requestBuffering: input.requestBuffering ?? "off",
     responseBuffering: input.responseBuffering ?? "off",
+    maxConcurrentPerOrigin,
+    maxQueuedPerOrigin,
+    upstreamQueueWaitMs,
     maxResponseBufferBytes,
     forwardHeaders: input.forwardHeaders !== false,
     preserveHost: input.preserveHost === true,

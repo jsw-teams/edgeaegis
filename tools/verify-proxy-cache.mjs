@@ -55,6 +55,8 @@ assert.deepEqual(proxy.getStats().responseCache, {
 for (const headers of [
   { cookie: "session=x" },
   { authorization: "Bearer x" },
+  { "x-api-key": "test" },
+  { connection: "upgrade", upgrade: "websocket" },
   { vary: "accept-language" },
   { "if-match": '"v1"' },
   { "if-none-match": '"v1"' },
@@ -63,12 +65,13 @@ for (const headers of [
   { "if-range": '"v1"' },
   { range: "bytes=0-5" },
   { "cache-control": "no-store" },
+  { "cache-control": 'max-age="0"' },
   { pragma: "no-cache" },
 ]) {
   const response = await send(headers);
   await response.arrayBuffer();
 }
-assert.equal(upstreamCalls, 12, "credentialed, varied, conditional, range and bypass requests must not hit cache");
+assert.equal(upstreamCalls, 15, "credentialed, varied, conditional, range and bypass requests must not hit cache");
 
 const largeProxy = createProxyHandler({
   fetchImpl: async () => new Response("x".repeat(8 * 1024 + 1), {

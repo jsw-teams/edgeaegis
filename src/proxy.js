@@ -1,4 +1,4 @@
-/** Fetch API reverse proxy with bounded bodies, safe upstream retries and streaming responses. */
+/** Fetch proxy with bounded upstream concurrency, backpressured bodies, and safe retries. */
 
 const HOP_BY_HOP = new Set([
   "connection",
@@ -12,6 +12,13 @@ const HOP_BY_HOP = new Set([
   "host",
 ]);
 const IDEMPOTENT_METHODS = new Set(["GET", "HEAD", "OPTIONS", "PUT", "DELETE"]);
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS", "TRACE"]);
+const NO_UPSTREAMS = Object.freeze([]);
+const CLIENT_METADATA = new Set([
+  "forwarded", "x-real-ip", "x-edgeaegis-request-id", "true-client-ip",
+  "cf-connecting-ip", "ali-real-client-ip", "eo-connecting-ip",
+  "x-vercel-forwarded-for", "x-nf-client-connection-ip",
+]);
 const CACHE_MAX_ENTRIES = 128;
 const CACHE_MAX_BYTES = 256 * 1024;
 const CACHE_MAX_ENTRY_BYTES = 8 * 1024;
@@ -24,22 +31,25 @@ const CONDITIONAL_REQUEST_HEADERS = Object.freeze([
   "if-range",
 ]);
 
-function hasConditionalRequest(request) {
-  return CONDITIONAL_REQUEST_HEADERS.some((name) => request.headers.has(name));
+function hasConditionalRequest(headers) {
+  return CONDITIONAL_REQUEST_HEADERS.some((name) => headers.has(name));
 }
 
 function connectionTokens(headers) {
-  return new Set((headers.get("connection") || "")
+  const value = headers.get("connection");
+  if (!value) return undefined;
+  return new Set(value
     .split(",")
     .map((token) => token.trim().toLowerCase())
     .filter((token) => /^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(token)));
 }
 
-function copyEndToEndHeaders(source, destination) {
+function copyEndToEndHeaders(source, destination, fromClient = false) {
   const nominated = connectionTokens(source);
   source.forEach((value, key) => {
     const lower = key.toLowerCase();
-    if (nominated.has(lower) || HOP_BY_HOP.has(lower)) return;
+    if (nominated?.has(lower) || HOP_BY_HOP.has(lower)) return;
+    if (fromClient && (CLIENT_METADATA.has(lower) || lower.startsWith("x-forwarded-"))) return;
     destination.append(key, value);
   });
 }
@@ -47,12 +57,12 @@ function copyEndToEndHeaders(source, destination) {
 function isWebSocketUpgrade(request) {
   return request.method.toUpperCase() === "GET" &&
     (request.headers.get("upgrade") || "").trim().toLowerCase() === "websocket" &&
-    connectionTokens(request.headers).has("upgrade");
+    connectionTokens(request.headers)?.has("upgrade");
 }
 
 function retryableRequest(request, bodyBytes, retryNonIdempotent) {
   const method = request.method.toUpperCase();
-  if (IDEMPOTENT_METHODS.has(method) && (!request.body || bodyBytes !== undefined || ["GET", "HEAD", "OPTIONS"].includes(method)))
+  if (IDEMPOTENT_METHODS.has(method) && (!request.body || bodyBytes !== undefined))
     return true;
   return retryNonIdempotent && bodyBytes !== undefined;
 }
@@ -70,7 +80,8 @@ function targetUrlFor(targetBase, requestUrl, route) {
 
 function makeRequestHeaders(request, url, route, clientIp, websocketUpgrade, requestId) {
   const headers = new Headers();
-  copyEndToEndHeaders(request.headers, headers);
+  // Only trusted configuration and the adapter may supply forwarding metadata.
+  copyEndToEndHeaders(request.headers, headers, true);
   for (const name of route.proxy.removeRequestHeaders) headers.delete(name);
   for (const [name, value] of Object.entries(route.proxy.requestHeaders)) headers.set(name, value);
   if (typeof requestId === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(requestId))
@@ -117,182 +128,197 @@ function responseHeaders(source, route) {
   return headers;
 }
 
-function publicCacheRequest(request) {
-  const directives = request.headers.get("cache-control") || "";
-  return request.method === "GET" && !request.body && !request.headers.has("authorization") &&
-    !request.headers.has("cookie") && !request.headers.has("range") &&
-    !request.headers.has("vary") && !hasConditionalRequest(request) &&
+function publicCacheHeaders(headers) {
+  const directives = headers.get("cache-control") || "";
+  return !headers.has("authorization") &&
+    !headers.has("cookie") && !headers.has("x-api-key") && !headers.has("upgrade") &&
+    !headers.has("range") && !headers.has("vary") && !hasConditionalRequest(headers) &&
     !/(?:^|,)\s*(?:no-cache|no-store)\b/i.test(directives) &&
-    !/(?:^|,)\s*max-age\s*=\s*0\b/i.test(directives) &&
-    !/\bno-cache\b/i.test(request.headers.get("pragma") || "");
+    !/(?:^|,)\s*max-age\s*=\s*"?0+\b/i.test(directives) &&
+    !/\bno-cache\b/i.test(headers.get("pragma") || "");
 }
 
-function publicCacheLifetime(request, response) {
-  if (request.method !== "GET" || request.body || request.headers.has("authorization") ||
-      request.headers.has("cookie") || request.headers.has("range") || request.headers.has("vary") ||
-      hasConditionalRequest(request) ||
-      /(?:^|,)\s*(?:no-cache|no-store)\b/i.test(request.headers.get("cache-control") || "") ||
-      response.status !== 200 || response.headers.has("set-cookie") || response.headers.has("vary")) return 0;
-  const type = (response.headers.get("content-type") || "").toLowerCase();
+function publicCacheLifetime(headers, now) {
+  if (headers.has("set-cookie") || headers.has("vary") || headers.has("content-range")) return 0;
+  const type = (headers.get("content-type") || "").toLowerCase();
   if (!(type.startsWith("text/") || /(?:^|\s|;)application\/(?:[a-z0-9.+-]+\+)?json\b/.test(type))) return 0;
-  const directives = (response.headers.get("cache-control") || "").toLowerCase();
-  if (!/(?:^|,)\s*public\b/.test(directives) || /(?:^|,)\s*(?:private|no-store|no-cache)\b/.test(directives)) return 0;
-  const sharedAge = /(?:^|,)\s*s-maxage\s*=\s*"?(\d+)"?/.exec(directives)?.[1];
-  const maxAge = /(?:^|,)\s*max-age\s*=\s*"?(\d+)"?/.exec(directives)?.[1];
+  const directives = (headers.get("cache-control") || "").toLowerCase();
+  if (!/(?:^|,)\s*public\s*(?:,|$)/.test(directives) || /(?:^|,)\s*(?:private|no-store|no-cache)\b/.test(directives)) return 0;
+  let sharedAge, maxAge;
+  for (const part of directives.split(",")) {
+    const directive = part.trim();
+    if (!/^(?:s-maxage|max-age)\b/.test(directive)) {
+      if (directive.includes('"')) return 0;
+      continue;
+    }
+    const match = /^(s-maxage|max-age)\s*=\s*(?:"(\d+)"|(\d+))$/.exec(directive);
+    if (!match) return 0;
+    const value = match[2] ?? match[3];
+    if (match[1] === "s-maxage") {
+      if (sharedAge !== undefined) return 0;
+      sharedAge = value;
+    } else {
+      if (maxAge !== undefined) return 0;
+      maxAge = value;
+    }
+  }
   const seconds = Number(sharedAge ?? maxAge);
   if (!Number.isSafeInteger(seconds) || seconds < 1) return 0;
-  const age = Number(response.headers.get("age") || 0);
-  const remainingMs = seconds * 1000 - (Number.isSafeInteger(age) && age > 0 ? age * 1000 : 0);
-  return remainingMs > 0 ? Math.min(CACHE_MAX_AGE_MS, remainingMs) : 0;
+  const age = Number(headers.get("age") || 0);
+  if (!Number.isSafeInteger(age) || age < 0) return 0;
+  const date = headers.get("date");
+  const apparentAge = date ? Math.max(0, now - Date.parse(date)) : 0;
+  const ageMs = Math.max(age * 1000, apparentAge);
+  const remainingMs = seconds * 1000 - ageMs;
+  return remainingMs > 0 ? { ageMs, ttl: Math.min(CACHE_MAX_AGE_MS, remainingMs) } : null;
 }
 
-async function readCacheCandidate(body) {
-  if (!body) return new Uint8Array();
-  const reader = body.getReader();
-  const chunks = [];
+// A fixed byte budget also bounds metadata when the source sends tiny chunks.
+function byteBuffer(limit, initialSize = 0) {
+  let bytes = new Uint8Array(initialSize);
   let size = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > CACHE_MAX_ENTRY_BYTES) {
-        await reader.cancel().catch(() => {});
-        return undefined;
+  return {
+    append(chunk) {
+      if (!bytes) return false;
+      const next = size + chunk.byteLength;
+      if (next > limit) {
+        bytes = undefined;
+        return false;
       }
-      chunks.push(value);
-    }
-  } finally {
-    try { reader.releaseLock(); } catch { /* already released */ }
-  }
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return bytes;
+      if (next > bytes.length) {
+        const grown = new Uint8Array(Math.min(limit, Math.max(next, bytes.length * 2)));
+        grown.set(bytes);
+        bytes = grown;
+      }
+      bytes.set(chunk, size);
+      size = next;
+      return true;
+    },
+    take() {
+      if (!bytes) return undefined;
+      return size === bytes.length ? bytes : bytes.slice(0, size);
+    },
+  };
 }
 
-function readBoundedWithTimeout(body, maxBytes, timeoutMs, controller, tooLargeName = "ResponseTooLargeError") {
+function timedReader(body, timeoutMs, controller, message) {
   const reader = body.getReader();
-  const chunks = [];
-  let size = 0;
-  return new Promise((resolve, reject) => {
-    let timer;
-    const onAbort = () => {
-      void reader.cancel(controller.signal.reason).catch(() => {});
-      reject(controller.signal.reason instanceof Error ? controller.signal.reason : new Error("request_aborted"));
-    };
-    const arm = () => {
-      clearTimeout(timer);
+  const { signal } = controller;
+  let timer;
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    clearTimeout(timer);
+    signal.removeEventListener("abort", onAbort);
+    reader.releaseLock();
+  };
+  const cancel = (reason) => {
+    if (closed) return;
+    // Cancelling resolves pending reads even if the source's cancel promise stalls.
+    void reader.cancel(reason).catch(() => {});
+    close();
+  };
+  const onAbort = () => cancel(signal.reason);
+  if (signal.aborted) onAbort();
+  else signal.addEventListener("abort", onAbort, { once: true });
+  return {
+    async read() {
+      if (signal.aborted) throw signal.reason;
       timer = setTimeout(() => {
-        const error = new Error("upstream_timeout");
+        const error = new Error(message);
         error.name = "UpstreamTimeoutError";
         controller.abort(error);
-        void reader.cancel(error).catch(() => {});
-        reject(error);
       }, timeoutMs);
-    };
-    const pump = async () => {
       try {
-        while (true) {
-          arm();
-          const { done, value } = await reader.read();
-          if (done) break;
-          size += value.byteLength;
-          if (size > maxBytes) {
-            const error = new Error("response_too_large");
-            error.name = tooLargeName;
-            controller.abort(error);
-            void reader.cancel(error).catch(() => {});
-            throw error;
-          }
-          chunks.push(value);
-        }
-        const output = new Uint8Array(size);
-        let offset = 0;
-        for (const chunk of chunks) {
-          output.set(chunk, offset);
-          offset += chunk.byteLength;
-        }
-        resolve(output);
+        const item = await reader.read();
+        if (signal.aborted) throw signal.reason;
+        if (item.done) close();
+        return item;
       } catch (error) {
-        reject(error);
+        close();
+        throw error;
       } finally {
         clearTimeout(timer);
-        controller.signal.removeEventListener("abort", onAbort);
-        try { reader.releaseLock(); } catch { /* already released */ }
       }
-    };
-    controller.signal.addEventListener("abort", onAbort, { once: true });
-    void pump();
-  });
+    },
+    cancel,
+  };
 }
 
-async function readOneWithTimeout(reader, timeoutMs, controller) {
-  let timer;
-  let onAbort;
-  try {
-    return await Promise.race([
-      reader.read(),
-      new Promise((_, reject) => {
-        timer = setTimeout(() => {
-          const error = new Error("upstream_send_timeout");
-          error.name = "UpstreamTimeoutError";
-          controller.abort(error);
-          void reader.cancel(error).catch(() => {});
-          reject(error);
-        }, timeoutMs);
-      }),
-      new Promise((_, reject) => {
-        onAbort = () => reject(controller.signal.reason instanceof Error
-          ? controller.signal.reason
-          : new Error("request_aborted"));
-        controller.signal.addEventListener("abort", onAbort, { once: true });
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-    if (onAbort) controller.signal.removeEventListener("abort", onAbort);
+async function readBoundedWithTimeout(body, maxBytes, timeoutMs, controller, tooLargeName = "ResponseTooLargeError") {
+  const reader = timedReader(body, timeoutMs, controller, "upstream_timeout");
+  const buffer = byteBuffer(maxBytes);
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) return buffer.take();
+    if (!buffer.append(value)) {
+      const error = new Error("payload_too_large");
+      error.name = tooLargeName;
+      controller.abort(error);
+      throw error;
+    }
   }
 }
 
-function streamWithIdleTimeout(body, timeoutMs, controller, request, abortFromRequest) {
+function streamWithIdleTimeout(body, timeoutMs, controller, finish, cacheWriter) {
   const reader = body.getReader();
-  let timer;
+  const { signal } = controller;
+  let timer, output;
   let settled = false;
-  const cleanup = () => {
-    if (settled) return;
+  let reading = false;
+  const cleanup = (outcome) => {
     settled = true;
     clearTimeout(timer);
-    request.signal?.removeEventListener("abort", abortFromRequest);
+    signal.removeEventListener("abort", onAbort);
+    finish(outcome);
+  };
+  const onAbort = () => {
+    // An idle downstream can stop pulling even if the origin has data ready.
+    cleanup(reading && signal.reason?.name === "UpstreamTimeoutError" ? "failure" : "cancel");
+    output.error(signal.reason);
+    void reader.cancel(signal.reason).catch(() => {});
   };
   const arm = () => {
     clearTimeout(timer);
-    timer = setTimeout(() => controller.abort(new Error("upstream_read_timeout")), timeoutMs);
+    timer = setTimeout(() => {
+      const error = new Error("upstream_read_timeout");
+      error.name = "UpstreamTimeoutError";
+      controller.abort(error);
+    }, timeoutMs);
   };
   return new ReadableStream({
-    async pull(streamController) {
+    start(streamController) {
+      output = streamController;
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    },
+    async pull() {
+      reading = true;
       arm();
       try {
         const { done, value } = await reader.read();
+        if (settled) return;
+        reading = false;
         if (done) {
-          cleanup();
-          streamController.close();
+          cacheWriter?.commit();
+          cleanup("success");
+          output.close();
         } else {
+          cacheWriter?.append(value);
+          output.enqueue(value);
           arm();
-          streamController.enqueue(value);
         }
       } catch (error) {
-        cleanup();
-        streamController.error(error);
+        if (settled) return;
+        cleanup("failure");
+        output.error(error);
       }
     },
-    async cancel(reason) {
-      cleanup();
+    cancel(reason) {
+      cleanup("cancel");
       controller.abort(reason);
-      await reader.cancel(reason).catch(() => {});
+      void reader.cancel(reason).catch(() => {});
     },
   });
 }
@@ -324,6 +350,10 @@ export class CircuitBreaker {
 
   isOpen(now = Date.now()) { return this.state === "open" && now < this.openUntil; }
 
+  cancelProbe() {
+    this.probesInFlight = Math.max(0, this.probesInFlight - 1);
+  }
+
   recordSuccess(probe = false) {
     if (probe) {
       this.probesInFlight = Math.max(0, this.probesInFlight - 1);
@@ -352,21 +382,77 @@ export class CircuitBreaker {
   }
 }
 
+function createOriginGate({ maxActive, maxQueued, queueWaitMs }) {
+  let active = 0;
+  const queue = new Set();
+
+  function tighten(settings) {
+    maxActive = Math.min(maxActive, settings.maxConcurrentPerOrigin ?? 16);
+    maxQueued = Math.min(maxQueued, settings.maxQueuedPerOrigin ?? 32);
+    queueWaitMs = Math.min(queueWaitMs, settings.upstreamQueueWaitMs ?? 25);
+  }
+
+  function makeRelease() {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      active--;
+      if (active < maxActive && queue.size) {
+        const next = queue.values().next().value;
+        active++;
+        next(makeRelease());
+      }
+    };
+  }
+
+  function acquire(signal) {
+    if (signal?.aborted) return undefined;
+    if (active < maxActive) {
+      active++;
+      return makeRelease();
+    }
+    if (queue.size >= maxQueued || queueWaitMs === 0) return undefined;
+
+    return new Promise((resolve) => {
+      const settle = (release) => {
+        if (!queue.delete(settle)) return;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        resolve(release);
+      };
+      const onAbort = () => settle(undefined);
+      const timer = setTimeout(onAbort, queueWaitMs);
+      queue.add(settle);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  return Object.freeze({
+    acquire,
+    tighten,
+    getStats() { return { inFlight: active, queued: queue.size, maxConcurrent: maxActive, maxQueued }; },
+  });
+}
+
 export function createProxyHandler({
   timeoutMs = 10000,
   fetchImpl = globalThis.fetch,
   failureThreshold = 5,
   openDurationMs = 15000,
   halfOpenMaxProbes = 1,
-  failureStatuses = [502, 503, 504],
+  failureStatuses = [502, 503, 504, 598, 599],
 } = {}) {
   const breakers = new Map();
-  const cursors = new WeakMap();
-  const routeCacheIds = new WeakMap();
+  const originGates = new Map();
+  const routes = new WeakMap();
   const responseCache = new Map();
+  const pendingFills = new Map();
   const cacheStats = { lookups: 0, hits: 0, stores: 0, bytes: 0 };
+  const upstreamErErrors = { 598: 0, 599: 0 };
+  let capacityRejected = 0;
   let nextRouteCacheId = 0;
-  const failureStatusSet = new Set(failureStatuses);
+  const failureStatusSet = new Set([...failureStatuses, 598, 599]);
 
   function getBreaker(origin) {
     let breaker = breakers.get(origin);
@@ -377,13 +463,41 @@ export function createProxyHandler({
     return breaker;
   }
 
-  function cacheKey(route, targetUrl) {
-    let id = routeCacheIds.get(route);
-    if (id === undefined) {
-      id = ++nextRouteCacheId;
-      routeCacheIds.set(route, id);
+  function getOriginGate(origin, proxyConfig) {
+    const maxConcurrentPerOrigin = proxyConfig.maxConcurrentPerOrigin ?? 16;
+    const maxQueuedPerOrigin = proxyConfig.maxQueuedPerOrigin ?? 32;
+    const upstreamQueueWaitMs = proxyConfig.upstreamQueueWaitMs ?? 25;
+    let gate = originGates.get(origin);
+    if (!gate) {
+      gate = createOriginGate({
+        maxActive: maxConcurrentPerOrigin,
+        maxQueued: maxQueuedPerOrigin,
+        queueWaitMs: upstreamQueueWaitMs,
+      });
+      originGates.set(origin, gate);
+    } else gate.tighten(proxyConfig);
+    return gate;
+  }
+
+  function routeState(route) {
+    let state = routes.get(route);
+    const upstreams = route.upstreams ?? NO_UPSTREAMS;
+    if (!state || state.target !== route.target || state.proxy !== route.proxy ||
+        (state.upstreams !== upstreams && (state.upstreams.length !== upstreams.length ||
+          state.upstreams.some((value, index) => value !== upstreams[index])))) {
+      state = {
+        id: ++nextRouteCacheId,
+        target: route.target,
+        proxy: route.proxy,
+        cacheAllowed: Object.isFrozen(route.proxy.requestHeaders)
+          ? publicCacheHeaders(new Headers(route.proxy.requestHeaders)) : undefined,
+        upstreams: Object.isFrozen(upstreams) ? upstreams : [...upstreams],
+        targets: [route.target, ...upstreams].map((raw) => new URL(raw)),
+        cursor: 0,
+      };
+      routes.set(route, state);
     }
-    return `${id}\0${targetUrl}`;
+    return state;
   }
 
   function removeCacheEntry(key, entry) {
@@ -391,9 +505,27 @@ export function createProxyHandler({
     cacheStats.bytes -= entry.bytes.byteLength;
   }
 
-  function pruneExpiredCache(now) {
-    for (const [key, entry] of responseCache) {
-      if (entry.expiresAt <= now) removeCacheEntry(key, entry);
+  function cacheKey(state, index, url) {
+    return `${state.id}\0${index}\0${url.href}`;
+  }
+
+  function beginFill(key) {
+    let token = pendingFills.get(key);
+    if (!token) {
+      token = { readers: 0 };
+      pendingFills.set(key, token);
+    }
+    token.readers++;
+    return token;
+  }
+
+  function invalidate(state, url) {
+    // A write affects every replica, including GETs still streaming an older value.
+    for (let index = 0; index < state.targets.length; index++) {
+      const key = cacheKey(state, index, url);
+      pendingFills.delete(key);
+      const entry = responseCache.get(key);
+      if (entry) removeCacheEntry(key, entry);
     }
   }
 
@@ -407,97 +539,142 @@ export function createProxyHandler({
     responseCache.delete(key);
     responseCache.set(key, entry);
     const headers = new Headers(entry.headers);
-    const initialAge = Number(headers.get("age") || 0);
-    headers.set("age", String((Number.isSafeInteger(initialAge) && initialAge > 0 ? initialAge : 0) +
-      Math.floor((now - entry.storedAt) / 1000)));
+    headers.set("age", String(Math.max(0, Math.floor((now - entry.generatedAt) / 1000))));
     headers.set("cache-status", "EdgeAegis; hit");
     headers.set("x-edgeaegis-cache", "HIT");
     return new Response(entry.bytes, { status: 200, headers });
   }
 
-  async function storeCacheResponse(request, key, response) {
-    const lifetime = publicCacheLifetime(request, response);
-    if (!lifetime) return response;
-    const length = Number(response.headers.get("content-length"));
-    if (Number.isFinite(length) && length > CACHE_MAX_ENTRY_BYTES) return response;
-    let bytes;
-    try { bytes = await readCacheCandidate(response.clone().body); }
-    catch { return response; }
-    if (!bytes || bytes.byteLength > CACHE_MAX_ENTRY_BYTES || bytes.byteLength > CACHE_MAX_BYTES) return response;
-
-    const now = Date.now();
-    pruneExpiredCache(now);
+  function storeCacheResponse(key, bytes, headers, generatedAt, expiresAt) {
+    if (expiresAt <= Date.now()) return;
     const previous = responseCache.get(key);
     if (previous) removeCacheEntry(key, previous);
     while (responseCache.size >= CACHE_MAX_ENTRIES || cacheStats.bytes + bytes.byteLength > CACHE_MAX_BYTES) {
       const oldestKey = responseCache.keys().next().value;
-      if (oldestKey === undefined) return response;
+      if (oldestKey === undefined) return;
       removeCacheEntry(oldestKey, responseCache.get(oldestKey));
     }
     responseCache.set(key, {
       bytes,
-      headers: [...response.headers],
-      storedAt: now,
-      expiresAt: now + lifetime,
+      headers,
+      generatedAt,
+      expiresAt,
     });
     cacheStats.bytes += bytes.byteLength;
     cacheStats.stores += 1;
-    const headers = new Headers(response.headers);
+  }
+
+  function createCacheWriter(key, token, source, headers) {
+    // Header rewriting must never turn a private origin response into a cacheable one.
+    const storedAt = Date.now();
+    const lifetime = publicCacheLifetime(source, storedAt);
+    if (!lifetime || headers.has("set-cookie") || headers.has("vary") || headers.has("content-range") ||
+        headers.get("cache-control") !== source.get("cache-control") ||
+        headers.get("age") !== source.get("age") || headers.get("content-type") !== source.get("content-type")) return;
+    const length = source.has("content-length") ? Number(source.get("content-length")) : undefined;
+    if (length !== undefined && (!Number.isSafeInteger(length) || length < 0 || length > CACHE_MAX_ENTRY_BYTES)) return;
+
+    const snapshot = [...headers];
     headers.set("cache-status", "EdgeAegis; fwd=uri-miss");
     headers.set("x-edgeaegis-cache", "MISS");
-    return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+    // Copy before enqueue: downstream readers may change or transfer their chunks.
+    const buffer = byteBuffer(length ?? CACHE_MAX_ENTRY_BYTES, length);
+    return {
+      append: buffer.append,
+      commit() {
+        if (pendingFills.get(key) !== token) return;
+        const bytes = buffer.take();
+        if (!bytes || (length !== undefined && bytes.length !== length)) return;
+        pendingFills.delete(key);
+        storeCacheResponse(key, bytes, snapshot, storedAt - lifetime.ageMs, storedAt + lifetime.ttl);
+      },
+    };
   }
 
   const forwardRequest = async function forwardRequest(request, url, route, bodyBytes, { clientIp = "", requestId } = {}) {
-    const rawTargets = [route.target, ...(route.upstreams || [])];
-    const targets = rawTargets.map((raw) => new URL(raw));
-    const first = cursors.get(route) ?? 0;
-    cursors.set(route, (first + 1) % targets.length);
-    const order = targets.map((_, offset) => (first + offset) % targets.length);
+    const state = routeState(route);
+    const { targets } = state;
+    const first = state.cursor;
+    state.cursor = (first + 1) % targets.length;
     const configuredTries = route.proxy.nextUpstream.tries;
     const maxTries = Math.min(targets.length, configuredTries);
     const retryable = retryableRequest(request, bodyBytes, route.proxy.nextUpstream.retryNonIdempotent);
-    const retryStatuses = new Set(route.proxy.nextUpstream.statuses);
+    const retryStatuses = route.proxy.nextUpstream.statuses;
     const hasBody = request.method !== "GET" && request.method !== "HEAD" && Boolean(request.body || bodyBytes);
     const maxBodyBytes = route.maxBodyBytes ?? 1024 * 1024;
     let attempted = 0;
     let lastError;
     let hadCandidate = false;
-    const cacheableRequest = publicCacheRequest(request);
+    let capacityLimited = false;
+    const cacheableRequest = request.method === "GET" && !request.body && publicCacheHeaders(request.headers) &&
+      (state.cacheAllowed ?? publicCacheHeaders(new Headers(route.proxy.requestHeaders)));
     if (cacheableRequest) cacheStats.lookups += 1;
 
-    for (const index of order) {
-      if (attempted >= maxTries) break;
+    for (let offset = 0; offset < targets.length && attempted < maxTries; offset++) {
+      if (request.signal?.aborted) break;
+      const index = (first + offset) % targets.length;
       const targetBase = targets[index];
+      // A wildcard route may serve multiple hosts and schemes through the same origin.
+      const key = cacheableRequest ? cacheKey(state, index, url) : undefined;
+      if (key) {
+        const cached = getCachedResponse(key, Date.now());
+        if (cached) {
+          cacheStats.hits += 1;
+          return cached;
+        }
+      }
       let targetUrl;
       try {
         targetUrl = targetUrlFor(targetBase, url, route);
       } catch {
         return Response.json({ error: "invalid_upstream_url" }, { status: 400, headers: { "cache-control": "no-store" } });
       }
-      if (cacheableRequest) {
-        const cached = getCachedResponse(cacheKey(route, targetUrl.toString()), Date.now());
-        if (cached) {
-          cacheStats.hits += 1;
-          return cached;
-        }
-      }
       const breaker = getBreaker(targetBase.origin);
+      if (breaker.isOpen()) continue;
+      const gate = getOriginGate(targetBase.origin, route.proxy);
+      const slot = gate.acquire(request.signal);
+      const releaseOrigin = !slot || typeof slot === "function" ? slot : await slot;
+      if (request.signal?.aborted) {
+        releaseOrigin?.();
+        break;
+      }
+      if (!releaseOrigin) {
+        capacityLimited = true;
+        capacityRejected++;
+        continue;
+      }
       const admission = breaker.acquire();
-      if (!admission.allowed) continue;
+      if (!admission.allowed) {
+        releaseOrigin();
+        continue;
+      }
       hadCandidate = true;
       attempted++;
 
-      const websocketUpgrade = isWebSocketUpgrade(request);
-      const headers = makeRequestHeaders(request, url, route, clientIp, websocketUpgrade, requestId);
       const controller = new AbortController();
+      const fill = key && beginFill(key);
       const abortFromRequest = () => controller.abort(request.signal.reason);
-      let requestBodyError;
-      if (request.signal?.aborted) abortFromRequest();
-      else request.signal?.addEventListener("abort", abortFromRequest, { once: true });
-      let connectTimer;
+      request.signal?.addEventListener("abort", abortFromRequest, { once: true });
+      let connectTimer, requestBodyError;
+      let settled = false;
+      let failed = false;
+      const finish = (outcome) => {
+        if (settled) return;
+        settled = true;
+        if (fill && --fill.readers === 0 && pendingFills.get(key) === fill) pendingFills.delete(key);
+        clearTimeout(connectTimer);
+        request.signal?.removeEventListener("abort", abortFromRequest);
+        if (!failed) {
+          if (outcome === "success") breaker.recordSuccess(admission.probe);
+          else if (outcome === "failure" && !request.signal?.aborted) breaker.recordFailure(Date.now(), admission.probe);
+          else if (admission.probe) breaker.cancelProbe();
+        }
+        releaseOrigin();
+      };
 
+      let fetching = false;
       try {
+        const headers = makeRequestHeaders(request, url, route, clientIp, isWebSocketUpgrade(request), requestId);
         let sendBody = bodyBytes;
         if (hasBody && bodyBytes === undefined) {
           if (route.proxy.requestBuffering === "on") {
@@ -511,41 +688,31 @@ export function createProxyHandler({
           } else {
             // Enforce the request limit while preserving back pressure. Full
             // CRS inspection still buffers first in shield.js when enabled.
-            const reader = request.body.getReader();
+            const sendTimeout = Math.min(route.proxy.sendTimeoutMs, route.timeoutMs ?? timeoutMs);
+            const reader = timedReader(request.body, sendTimeout, controller, "upstream_send_timeout");
             let total = 0;
             sendBody = new ReadableStream({
               async pull(streamController) {
-                let item;
                 try {
-                  item = await readOneWithTimeout(reader, Math.min(route.proxy.sendTimeoutMs, route.timeoutMs ?? timeoutMs), controller);
+                  const { done, value } = await reader.read();
+                  if (done) {
+                    streamController.close();
+                    return;
+                  }
+                  total += value.byteLength;
+                  if (total > maxBodyBytes) {
+                    const error = new Error("payload_too_large");
+                    error.name = "PayloadTooLargeError";
+                    throw error;
+                  }
+                  streamController.enqueue(value);
                 } catch (error) {
-                  streamController.error(error);
-                  void reader.cancel(error).catch(() => {});
-                  try { reader.releaseLock(); } catch { /* already released */ }
-                  return;
-                }
-                const { done, value } = item;
-                if (done) {
-                  try { reader.releaseLock(); } catch { /* already released */ }
-                  streamController.close();
-                  return;
-                }
-                total += value.byteLength;
-                if (total > maxBodyBytes) {
-                  const error = new Error("payload_too_large");
-                  error.name = "PayloadTooLargeError";
                   requestBodyError = error;
                   controller.abort(error);
-                  void reader.cancel(error).catch(() => {});
                   streamController.error(error);
-                  return;
                 }
-                streamController.enqueue(value);
               },
-              async cancel(reason) {
-                await reader.cancel(reason).catch(() => {});
-                try { reader.releaseLock(); } catch { /* already released */ }
-              },
+              cancel: reader.cancel,
             });
           }
         }
@@ -567,66 +734,81 @@ export function createProxyHandler({
         }, hasBody && bodyBytes === undefined && route.proxy.requestBuffering === "off"
           ? Math.max(route.proxy.connectTimeoutMs, route.proxy.sendTimeoutMs)
           : Math.min(route.proxy.connectTimeoutMs, route.timeoutMs ?? timeoutMs));
+        fetching = true;
         const upstreamRes = await fetchImpl(targetUrl.toString(), init);
         clearTimeout(connectTimer);
+        if (!SAFE_METHODS.has(request.method) && upstreamRes.status >= 200 && upstreamRes.status < 400)
+          invalidate(state, url);
+        if (upstreamRes.status === 598 || upstreamRes.status === 599)
+          upstreamErErrors[upstreamRes.status]++;
         if (upstreamRes.status === 101) {
-          request.signal?.removeEventListener("abort", abortFromRequest);
-          breaker.recordSuccess(admission.probe);
+          finish("success");
           return upstreamRes;
         }
 
-        const failed = failureStatusSet.has(upstreamRes.status);
-        const retryStatus = retryStatuses.has(upstreamRes.status);
-        if (retryable && retryStatus && attempted < maxTries) {
-          breaker.recordFailure(Date.now(), admission.probe);
-          try { await upstreamRes.body?.cancel(); } catch { /* Best effort */ }
-          request.signal?.removeEventListener("abort", abortFromRequest);
+        if (retryable && retryStatuses.includes(upstreamRes.status) && attempted < maxTries) {
+          finish("failure");
+          void upstreamRes.body?.cancel().catch(() => {});
           continue;
         }
+        failed = failureStatusSet.has(upstreamRes.status);
         if (failed) breaker.recordFailure(Date.now(), admission.probe);
-        else breaker.recordSuccess(admission.probe);
 
-        let responseBody = upstreamRes.body;
-        if (route.proxy.responseBuffering === "on" && responseBody) {
-          try {
-            responseBody = await readBoundedWithTimeout(
-              responseBody,
-              route.proxy.maxResponseBufferBytes,
-              route.proxy.readTimeoutMs,
-              controller,
-            );
-            request.signal?.removeEventListener("abort", abortFromRequest);
-          } catch (error) {
-            request.signal?.removeEventListener("abort", abortFromRequest);
-            return Response.json({ error: error?.name === "ResponseTooLargeError" ? "upstream_response_too_large" : "upstream_timeout" }, {
-              status: error?.name === "ResponseTooLargeError" ? 502 : 504,
-              headers: { "cache-control": "no-store" },
-            });
-          }
-        } else if (responseBody) {
-          responseBody = streamWithIdleTimeout(
-            responseBody,
-            route.proxy.readTimeoutMs,
-            controller,
-            request,
-            abortFromRequest,
-          );
-        } else {
-          clearTimeout(connectTimer);
-          request.signal?.removeEventListener("abort", abortFromRequest);
+        if (upstreamRes.status === 598 || upstreamRes.status === 599) {
+          finish("failure");
+          void upstreamRes.body?.cancel().catch(() => {});
+          return Response.json({
+            error: upstreamRes.status === 598 ? "upstream_overloaded" : "upstream_runtime_error",
+            message: "Upstream temporarily unavailable",
+          }, {
+            status: 503,
+            headers: {
+              "cache-control": "no-store",
+              "retry-after": "1",
+              "x-edgeaegis-upstream-status": String(upstreamRes.status),
+            },
+          });
         }
-        const response = new Response(responseBody, {
+
+        const outgoing = responseHeaders(upstreamRes.headers, route);
+        const writer = key && upstreamRes.status === 200
+          ? createCacheWriter(key, fill, upstreamRes.headers, outgoing)
+          : undefined;
+        let responseBody = upstreamRes.body;
+        if (responseBody && route.proxy.responseBuffering !== "on") {
+          responseBody = streamWithIdleTimeout(responseBody, route.proxy.readTimeoutMs, controller, finish, writer);
+        } else {
+          if (responseBody) {
+            try {
+              responseBody = await readBoundedWithTimeout(
+                responseBody,
+                route.proxy.maxResponseBufferBytes,
+                route.proxy.readTimeoutMs,
+                controller,
+              );
+            } catch (error) {
+              finish("failure");
+              const tooLarge = error?.name === "ResponseTooLargeError";
+              return Response.json({ error: tooLarge ? "upstream_response_too_large" : "upstream_timeout" }, {
+                status: tooLarge ? 502 : 504,
+                headers: { "cache-control": "no-store" },
+              });
+            }
+            writer?.append(responseBody);
+          }
+          writer?.commit();
+          finish("success");
+        }
+        return new Response(responseBody, {
           status: upstreamRes.status,
           statusText: upstreamRes.statusText,
-          headers: responseHeaders(upstreamRes.headers, route),
+          headers: outgoing,
         });
-        if (!cacheableRequest) return response;
-        return await storeCacheResponse(request, cacheKey(route, targetUrl.toString()), response);
       } catch (error) {
-        clearTimeout(connectTimer);
-        request.signal?.removeEventListener("abort", abortFromRequest);
-        breaker.recordFailure(Date.now(), admission.probe);
-        if (error?.name === "PayloadTooLargeError" || requestBodyError?.name === "PayloadTooLargeError") {
+        const tooLarge = error?.name === "PayloadTooLargeError" || requestBodyError?.name === "PayloadTooLargeError";
+        finish(!fetching || tooLarge || requestBodyError ? "cancel" : "failure");
+        controller.abort(error);
+        if (tooLarge) {
           return Response.json({ error: "payload_too_large" }, { status: 413, headers: { "cache-control": "no-store" } });
         }
         lastError = error;
@@ -634,7 +816,16 @@ export function createProxyHandler({
       }
     }
 
+    if (request.signal?.aborted) {
+      return Response.json({ error: "request_aborted" }, { status: 400, headers: { "cache-control": "no-store" } });
+    }
     if (!hadCandidate) {
+      if (capacityLimited) {
+        return Response.json({ error: "upstream_capacity", message: "Upstream temporarily at capacity" }, {
+          status: 503,
+          headers: { "cache-control": "no-store", "retry-after": "1" },
+        });
+      }
       const retryAfter = Math.max(1, Math.ceil(Math.min(...targets.map((target) => {
         const breaker = getBreaker(target.origin);
         return breaker.state === "open" ? Math.max(1, (breaker.openUntil - Date.now()) / 1000) : 1;
@@ -651,6 +842,13 @@ export function createProxyHandler({
     }, { status: isTimeout ? 504 : 502, headers: { "cache-control": "no-store" } });
   };
   forwardRequest.getStats = () => ({
+    upstreamErErrors: { ...upstreamErErrors },
+    upstreamCapacity: {
+      rejected: capacityRejected,
+      active: [...originGates.values()].reduce((total, gate) => total + gate.getStats().inFlight, 0),
+      queued: [...originGates.values()].reduce((total, gate) => total + gate.getStats().queued, 0),
+      gates: originGates.size,
+    },
     responseCache: {
       lookups: cacheStats.lookups,
       hits: cacheStats.hits,

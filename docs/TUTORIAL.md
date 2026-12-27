@@ -104,12 +104,21 @@ proxy: {
   connectTimeoutMs: 5000,
   sendTimeoutMs: 10000,
   readTimeoutMs: 30000,
-  requestBuffering: "on",
+  requestBuffering: "off",
   responseBuffering: "off",
+  maxConcurrentPerOrigin: 16,
+  maxQueuedPerOrigin: 32,
+  upstreamQueueWaitMs: 25,
   forwardHeaders: true,
-  nextUpstream: { tries: 2, statuses: [502, 503, 504] }
+  nextUpstream: { tries: 2, statuses: [502] }
 }
 ```
+
+请求体默认流式转发并施加背压；共享 WAF 仍先执行检查。`requestBuffering: "on"` 仅用于确实要求完整缓冲请求体的上游。并发闸门是单个运行实例内的限制，不构成跨 ESA 节点的全局配额。ESA ER 的 598/599 默认会被记为上游故障并转成 503，不自动重试；598 表示 ER 过载或限流，599 表示未捕获异常。
+
+代理会移除客户端传入的 `Forwarded`、`X-Forwarded-*`、`X-Real-IP`、受支持平台的来源 IP 头和 `X-EdgeAegis-Request-Id`。开启 `forwardHeaders` 时，代理会按请求 URL 和适配器提供的客户端 IP 生成转发头。关闭时也不会透传客户端原值。
+
+实例缓存按路由、上游和完整请求 URL 隔离。只有明确标为 `public`、具有有效缓存期限且不超过 8 KiB 的文本或 JSON 响应才会在读取完成后入缓存。带 `Authorization`、`Cookie`、`X-API-Key`、范围、条件或升级请求头的请求会绕过缓存。写入成功后，同一路由下该 URL 的所有上游缓存及尚未完成的旧缓存写入都会失效。使用其他自定义凭据的接口应由上游设置 `Cache-Control: private, no-store`。
 
 `adaptiveProtection` 默认自动按 60 分钟建立每路由基线，计算请求速率中位数/MAD 异常阈值，并按成功客户端速率 P95 生成令牌桶；路由 ID 自动生成，无需手工添加或切换模式。训练达到默认的 10 分钟、100 个正常请求和 10 个客户端后，L0 自动执行学习出的限流，且已确认的本地特征检查先运行。经配置的上游 WAF API 接收聚合报告并可返回有界、短期的 L0 策略；所有部署共用同一算法和执行路径。完整算法、策略字段及反代映射见 [自适应防护说明](ADAPTIVE-PROTECTION.md)。
 

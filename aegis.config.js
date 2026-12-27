@@ -45,7 +45,7 @@ export default {
     failureThreshold: 5,
     openDurationMs: 15000,
     halfOpenMaxProbes: 1,
-    failureStatuses: [502, 503, 504]
+    failureStatuses: [502, 503, 504, 598, 599]
   },
 
   // Fetch 反代对应 NGINX proxy_* 设置。上游响应默认流式透传；CRS 响应体
@@ -54,8 +54,13 @@ export default {
     connectTimeoutMs: 10000,
     sendTimeoutMs: 10000,
     readTimeoutMs: 30000,
-    requestBuffering: "on",
+    // Large or otherwise unbuffered bodies are streamed to the upstream with
+    // back pressure; the shared WAF still inspects requests before proxying.
+    requestBuffering: "off",
     responseBuffering: "off",
+    maxConcurrentPerOrigin: 16,
+    maxQueuedPerOrigin: 32,
+    upstreamQueueWaitMs: 25,
     maxResponseBufferBytes: 1024 * 1024,
     forwardHeaders: true,
     requestHeaders: {},
