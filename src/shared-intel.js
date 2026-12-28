@@ -29,6 +29,7 @@ function toHex(bytes) {
 
 /** 严格脱敏构造可共享的安全情报条目（不保留任何原始请求体/凭证/PII） */
 export function sanitizeIntelSignal(raw = {}, nodeId = "local", now = Date.now()) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) raw = {};
   const category = String(raw.category || "unknown").slice(0, 48).toLowerCase();
   const ruleId = raw.ruleId ? String(raw.ruleId).slice(0, 96) : undefined;
   const cveId = raw.cveId && /^CVE-\d{4}-\d{4,7}$/i.test(raw.cveId) ? raw.cveId.toUpperCase() : undefined;
@@ -42,10 +43,10 @@ export function sanitizeIntelSignal(raw = {}, nodeId = "local", now = Date.now()
     : [];
 
   // 显式丢弃敏感键
-  const cleanMeta = {};
+  const cleanMeta = Object.create(null);
   if (raw.meta && typeof raw.meta === "object") {
     for (const [k, v] of Object.entries(raw.meta)) {
-      if (SENSITIVE_KEY_RE.test(k)) continue;
+      if (/^(?:__proto__|prototype|constructor)$/i.test(k) || SENSITIVE_KEY_RE.test(k)) continue;
       if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
         cleanMeta[k.slice(0, 32)] = typeof v === "string" ? v.slice(0, 64) : v;
       }
@@ -78,37 +79,66 @@ export function createSharedIntelClient(config = {}) {
   const endpoint = typeof config.endpoint === "string" ? config.endpoint : "";
   const signingSecret = typeof config.signingSecret === "string" ? config.signingSecret : "";
   const feedSigningSecret = typeof config.feedSigningSecret === "string" ? config.feedSigningSecret : "";
+  if (endpoint && (uploadEnabled || subscribeEnabled) && signingSecret.length < 16)
+    throw new Error("Shared intelligence endpoints require a node signingSecret of at least 16 characters");
+  if (feedSigningSecret && feedSigningSecret.length < 32)
+    throw new Error("feedSigningSecret must be at least 32 characters when configured");
   if (subscribeEnabled && autoApplyMode === "high_confidence_block" && feedSigningSecret.length < 32)
     throw new Error("high_confidence_block requires a feedSigningSecret of at least 32 characters");
   const maxCache = config.maxCache ?? 4096;
+  const maxRevoked = config.maxRevoked ?? 10_000;
+  if (!Number.isSafeInteger(maxCache) || maxCache < 1 || maxCache > 1_000_000 ||
+      !Number.isSafeInteger(maxRevoked) || maxRevoked < 1 || maxRevoked > 1_000_000)
+    throw new RangeError("Shared intelligence cache limits must be positive integers no greater than 1000000");
   const minSourcesForBlock = Math.max(1, config.minSourcesForBlock ?? 2);
   const blockConfidenceThreshold = Math.max(0.5, Math.min(1, config.blockConfidenceThreshold ?? 0.9));
   const fetchImpl = config.fetch || globalThis.fetch;
 
   const cache = new Map(); // sigHash -> { entry, sources: Set<string>, expiresAt, revoked }
-  const revokedHashes = new Set();
+  const revokedHashes = new Map(); // hash -> expiresAt
   const sourceReputation = new Map(); // sourceId -> 0..1
   const outbox = [];
   let cryptoKey = null;
+  let cryptoKeyPending = null;
+  let feedKey = null;
+  let feedKeyPending = null;
 
   async function getKey() {
     if (cryptoKey) return cryptoKey;
     if (!signingSecret || signingSecret.length < 16) return null;
-    cryptoKey = await globalThis.crypto.subtle.importKey(
-      "raw",
-      ENCODER.encode(signingSecret),
-      { name: "HMAC", hash: "SHA-256" },
-      false,
-      ["sign", "verify"],
-    );
-    return cryptoKey;
+    if (!cryptoKeyPending) cryptoKeyPending = globalThis.crypto.subtle.importKey(
+        "raw", ENCODER.encode(signingSecret), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"],
+      ).then((key) => { cryptoKey = key; return key; }).catch((error) => {
+        cryptoKeyPending = null;
+        throw error;
+      });
+    return cryptoKeyPending;
   }
 
-  async function signPayload(payload) {
+  async function getFeedKey() {
+    if (feedKey) return feedKey;
+    if (!feedSigningSecret) return null;
+    if (!feedKeyPending) feedKeyPending = globalThis.crypto.subtle.importKey(
+        "raw", ENCODER.encode(feedSigningSecret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"],
+      ).then((key) => { feedKey = key; return key; }).catch((error) => {
+        feedKeyPending = null;
+        throw error;
+      });
+    return feedKeyPending;
+  }
+
+  function pruneRevoked(now = Date.now()) {
+    for (const [hash, expiresAt] of revokedHashes) if (expiresAt <= now) revokedHashes.delete(hash);
+  }
+
+  async function signRequest(method, target, bodyText = "") {
     const key = await getKey();
     if (!key) return null;
-    const sig = new Uint8Array(await globalThis.crypto.subtle.sign("HMAC", key, ENCODER.encode(payload)));
-    return toHex(sig);
+    const timestamp = String(Date.now());
+    const nonce = toHex(globalThis.crypto.getRandomValues(new Uint8Array(16)));
+    const canonical = `${method}\n${target}\n${timestamp}\n${nonce}\n${bodyText}`;
+    const sig = new Uint8Array(await globalThis.crypto.subtle.sign("HMAC", key, ENCODER.encode(canonical)));
+    return { timestamp, nonce, signature: toHex(sig) };
   }
 
   function ingest(rawEntry, now = Date.now()) {
@@ -144,9 +174,14 @@ export function createSharedIntelClient(config = {}) {
     };
   }
 
-  function revoke(sigHash) {
-    revokedHashes.add(String(sigHash).toLowerCase());
-    cache.delete(String(sigHash).toLowerCase());
+  function revoke(sigHash, now = Date.now()) {
+    const key = String(sigHash || "").toLowerCase();
+    if (!/^[a-f0-9]{8,64}$/.test(key)) return false;
+    pruneRevoked(now);
+    if (!revokedHashes.has(key) && revokedHashes.size >= maxRevoked) return false;
+    revokedHashes.set(key, now + 7 * 24 * 60 * 60_000);
+    cache.delete(key);
+    return true;
   }
 
   function adjustReputation(sourceId, delta) {
@@ -156,6 +191,7 @@ export function createSharedIntelClient(config = {}) {
 
   function lookup(sigHash, now = Date.now()) {
     if (autoApplyMode === "off" || !sigHash) return null;
+    pruneRevoked(now);
     const key = String(sigHash).toLowerCase();
     if (revokedHashes.has(key)) return null;
     const record = cache.get(key);
@@ -194,13 +230,17 @@ export function createSharedIntelClient(config = {}) {
       if (uploadEnabled && outbox.length > 0) {
         const batch = outbox.splice(0, 64);
         const body = JSON.stringify({ nodeId, signals: batch });
-        const sig = await signPayload(body);
+        const signed = await signRequest("POST", "/v1/signals", body);
         const res = await fetchImpl(`${endpoint.replace(/\/$/, "")}/v1/signals`, {
           method: "POST",
           headers: {
             "content-type": "application/json",
             "x-edgeaegis-node": nodeId,
-            ...(sig ? { "x-edgeaegis-sig": sig } : {}),
+            ...(signed ? {
+              "x-edgeaegis-ts": signed.timestamp,
+              "x-edgeaegis-nonce": signed.nonce,
+              "x-edgeaegis-sig": signed.signature,
+            } : {}),
           },
           body,
           signal: AbortSignal.timeout(5000),
@@ -209,8 +249,18 @@ export function createSharedIntelClient(config = {}) {
         result.uploaded = batch.length;
       }
       if (subscribeEnabled) {
-        const res = await fetchImpl(`${endpoint.replace(/\/$/, "")}/v1/feed`, {
-          headers: { "x-edgeaegis-node": nodeId },
+        const feedUrl = `${endpoint.replace(/\/$/, "")}/v1/feed`;
+        const target = new URL(feedUrl).pathname + new URL(feedUrl).search;
+        const signed = await signRequest("GET", target);
+        const res = await fetchImpl(feedUrl, {
+          headers: {
+            "x-edgeaegis-node": nodeId,
+            ...(signed ? {
+              "x-edgeaegis-ts": signed.timestamp,
+              "x-edgeaegis-nonce": signed.nonce,
+              "x-edgeaegis-sig": signed.signature,
+            } : {}),
+          },
           signal: AbortSignal.timeout(5000),
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -219,7 +269,7 @@ export function createSharedIntelClient(config = {}) {
         if (feedSigningSecret) {
           const signature = res.headers.get("x-edgeaegis-feed-sig") || "";
           if (!/^[a-f0-9]{64}$/i.test(signature)) throw new Error("unsigned_intel_feed");
-          const key = await globalThis.crypto.subtle.importKey("raw", ENCODER.encode(feedSigningSecret), {name:"HMAC",hash:"SHA-256"}, false, ["sign"]);
+          const key = await getFeedKey();
           const expected = new Uint8Array(await globalThis.crypto.subtle.sign("HMAC", key, ENCODER.encode(rawFeed)));
           const hex = toHex(expected);
           let difference = 0;
@@ -227,7 +277,9 @@ export function createSharedIntelClient(config = {}) {
           if (difference !== 0) throw new Error("invalid_intel_feed_signature");
         }
         const data = JSON.parse(rawFeed);
-        for (const rev of data.revoked || []) revoke(rev);
+        for (const rev of data.revoked || []) {
+          if (!revoke(rev)) throw new Error("invalid_or_over_capacity_revocation");
+        }
         for (const item of data.signals || []) {
           if (ingest(item).accepted) result.fetched += 1;
         }

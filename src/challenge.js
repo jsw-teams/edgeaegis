@@ -45,6 +45,8 @@ export function createChallengeEngine(config = {}) {
   const ttlMs = config.ttlMs ?? 120_000;
   const apiSkewMs = config.apiSkewMs ?? 60_000;
   const maxNonces = config.maxNonces ?? 8192;
+  if (!Number.isSafeInteger(maxNonces) || maxNonces < 1 || maxNonces > 1_000_000)
+    throw new RangeError("maxNonces must be an integer from 1 to 1000000");
   const rateLimitMax = config.rateLimitMax ?? 10;
   const rateLimitWindowMs = config.rateLimitWindowMs ?? 60_000;
   const nonJsPolicy = ["allow_observe", "fallback_rate_limit", "block"].includes(config.nonJsPolicy)
@@ -70,25 +72,23 @@ export function createChallengeEngine(config = {}) {
     if (typeof secret !== "string" || secret.length < 16) {
       throw new Error(`Missing or weak challenge signing key for kid="${kid}" (min 16 chars)`);
     }
-    const key = await globalThis.crypto.subtle.importKey(
-      "raw",
-      ENCODER.encode(secret),
-      { name: "HMAC", hash: "SHA-256" },
-      false,
-      ["sign", "verify"],
+    const pending = globalThis.crypto.subtle.importKey(
+      "raw", ENCODER.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"],
     );
-    cryptoKeyCache.set(kid, key);
-    return key;
+    cryptoKeyCache.set(kid, pending);
+    try {
+      const key = await pending;
+      cryptoKeyCache.set(kid, key);
+      return key;
+    } catch (error) {
+      if (cryptoKeyCache.get(kid) === pending) cryptoKeyCache.delete(kid);
+      throw error;
+    }
   }
 
   function pruneNonces(now) {
-    for (const [n, exp] of localNonces) {
-      if (exp <= now) localNonces.delete(n);
-      else if (localNonces.size < maxNonces) break;
-    }
-    while (localNonces.size >= maxNonces) {
-      localNonces.delete(localNonces.keys().next().value);
-    }
+    for (const [nonce, expiresAt] of localNonces)
+      if (expiresAt <= now) localNonces.delete(nonce);
   }
 
   async function consumeNonce(nonce, expiresAt, now) {
@@ -99,6 +99,7 @@ export function createChallengeEngine(config = {}) {
     const existing = localNonces.get(nonce);
     if (existing && existing > now) return false;
     if (localNonces.size >= maxNonces) pruneNonces(now);
+    if (localNonces.size >= maxNonces) return false;
     localNonces.set(nonce, expiresAt);
     return true;
   }
@@ -153,7 +154,8 @@ export function createChallengeEngine(config = {}) {
       return { valid: false, reason: "decode_failed" };
     }
 
-    if (!payload || !payload.kid || !payload.nonce || !Number.isFinite(payload.exp)) {
+    if (!payload || !payload.kid || typeof payload.nonce !== "string" || payload.nonce.length > 128 ||
+        !/^[A-Za-z0-9_-]{1,128}$/.test(payload.nonce) || !Number.isFinite(payload.exp)) {
       return { valid: false, reason: "invalid_payload" };
     }
     if (now > payload.exp) return { valid: false, reason: "expired" };
@@ -206,6 +208,8 @@ export function createChallengeEngine(config = {}) {
     const sigHeader = request.headers.get("x-edgeaegis-sig");
     const kid = request.headers.get("x-edgeaegis-kid") || activeKeyId;
     if (!tsHeader || !nonce || !sigHeader) return { valid: false, reason: "missing_api_auth_headers" };
+    if (nonce.length > 128 || !/^[A-Za-z0-9_-]{1,128}$/.test(nonce))
+      return { valid: false, reason: "invalid_nonce" };
     const ts = Number(tsHeader);
     if (!Number.isFinite(ts) || Math.abs(now - ts) > apiSkewMs) {
       return { valid: false, reason: "timestamp_out_of_window" };
@@ -227,7 +231,7 @@ export function createChallengeEngine(config = {}) {
       return { valid: false, reason: "malformed_signature" };
     }
     if (!timingSafeEqual(expected, provided)) return { valid: false, reason: "bad_signature" };
-    const fresh = await consumeNonce(`api:${kid}:${nonce}`, now + apiSkewMs * 2, now);
+    const fresh = await consumeNonce(`api:${kid}:${nonce}`, ts + apiSkewMs + 1, now);
     if (!fresh) return { valid: false, reason: "replayed_nonce" };
     return { valid: true, kid, clientType: "api" };
   }

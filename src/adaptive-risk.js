@@ -1,3 +1,5 @@
+import { parseIp } from "./ip-address.js";
+
 /**
  * EdgeAegis 跨请求行为关联与自适应风险评分决策引擎
  *
@@ -66,24 +68,17 @@ function normalizeIpBucket(ip, ipv6Prefix = 64) {
   const trimmed = ip.trim().toLowerCase();
   if (!trimmed.includes(":")) return trimmed;
   // IPv6 按前缀归一化（默认 /64），降低同网段 SLAAC 地址轮换带来的逃逸
-  const groups = expandIpv6Groups(trimmed);
-  if (!groups) return trimmed;
+  let address;
+  try {
+    address = parseIp(trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed);
+  } catch { return trimmed; }
+  if (address.isIPv4MappedAddress()) return address.bytes.subarray(12).join(".");
   const keepGroups = Math.max(1, Math.min(8, Math.floor(ipv6Prefix / 16)));
-  return `${groups.slice(0, keepGroups).join(":")}::/${keepGroups * 16}`;
-}
-
-function expandIpv6Groups(ip) {
-  const clean = ip.startsWith("[") && ip.endsWith("]") ? ip.slice(1, -1) : ip;
-  const parts = clean.split("::");
-  if (parts.length > 2) return null;
-  const head = parts[0] ? parts[0].split(":").filter(Boolean) : [];
-  const tail = parts.length === 2 && parts[1] ? parts[1].split(":").filter(Boolean) : [];
-  const missing = 8 - head.length - tail.length;
-  if (parts.length === 1 && head.length !== 8) return null;
-  if (missing < 0) return null;
-  const full = [...head, ...Array(Math.max(0, missing)).fill("0"), ...tail];
-  if (full.length !== 8) return null;
-  return full.map((g) => g.padStart(4, "0"));
+  const groups = [];
+  for (let i = 0; i < keepGroups * 2; i += 2) {
+    groups.push(((address.bytes[i] << 8) | address.bytes[i + 1]).toString(16).padStart(4, "0"));
+  }
+  return `${groups.join(":")}::/${keepGroups * 16}`;
 }
 
 function deriveClientIdentity(ip, meta = {}, ipv6Prefix = 64) {
@@ -535,7 +530,11 @@ export function createAdaptiveRisk(config = {}) {
     // 有界自动调优：误报率偏高时微调阈值，但不超出 [minThreshold, maxThreshold]
     if (totalDecisions >= 50 && falsePositiveCount / totalDecisions > 0.02) {
       const next = Math.min(policy.maxThreshold, policy.threshold + 0.5);
-      if (next !== policy.threshold) {
+      if (next > policy.threshold) {
+        if (policy.mode === "enforce") {
+          const increase = next - policy.threshold;
+          for (const action of Object.keys(DEFAULT_ACTIONS)) policy.actions[action] += increase;
+        }
         policy.threshold = next;
       }
     }

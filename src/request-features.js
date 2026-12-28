@@ -1,3 +1,4 @@
+const ENCODER = new TextEncoder();
 const DEEP_WINDOW_CHARS = 16 * 1024;
 const DEEP_OVERLAP_CHARS = 4 * 1024;
 const DEFAULT_DEEP_SCAN_CHARS = 64 * 1024;
@@ -85,7 +86,10 @@ export function createRequestFeatureScanner({
   let carry = "";
   let deepBuffer = "";
   let finished = false;
-  let deepSuppressed = false;
+  let binary = false;
+  let prefix;
+  let prefixSize = 0;
+  let dnsBody = false;
 
   function inspectDeepWindow(text) {
     if (!text) return;
@@ -123,18 +127,16 @@ export function createRequestFeatureScanner({
       const part = text.slice(offset, offset + DEEP_WINDOW_CHARS);
       const combined = carry + part;
       const { value: decoded, candidates } = collectLexicalFamilies(combined, families);
-      if (!deepSuppressed) {
-        for (const [id, family, crsRuleId, signature] of CONFIRMED_SIGNATURES) {
-          if (!candidates.has(family)) continue;
-          if (hitIds.has(id) || !signature.test(decoded)) continue;
-          hitIds.add(id);
-          families.add(family);
-          hits.push({ id, family, ...(crsRuleId ? { crsRuleId } : {}), detector: "high-confidence-signature" });
-        }
+      for (const [id, family, crsRuleId, signature] of CONFIRMED_SIGNATURES) {
+        if (!candidates.has(family) || (binary && family === "protocol")) continue;
+        if (hitIds.has(id) || !signature.test(decoded)) continue;
+        hitIds.add(id);
+        families.add(family);
+        hits.push({ id, family, ...(crsRuleId ? { crsRuleId } : {}), detector: "high-confidence-signature" });
       }
       if (stopOnHit && hits.length) return;
       carry = combined.slice(-DEEP_OVERLAP_CHARS);
-      if (deepSuppressed) continue;
+      if (binary) continue;
       if (deepScanChars >= maxDeepScanChars) {
         deepBuffer = (deepBuffer + part).slice(-DEEP_WINDOW_CHARS);
         continue;
@@ -154,18 +156,34 @@ export function createRequestFeatureScanner({
     if (finished) throw new Error("request feature scanner is already finished");
     const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
     totalBytes += bytes.byteLength;
-    if (deepSuppressed) return writeResult;
+    if (prefix) {
+      const take = Math.min(prefix.length - prefixSize, bytes.length);
+      prefix.set(bytes.subarray(0, take), prefixSize);
+      prefixSize += take;
+      if (prefixSize < prefix.length) return writeResult;
+      binary = isBinaryPrefix(prefix, dnsBody);
+      scan(prefix);
+      prefix = undefined;
+      scan(bytes.subarray(take));
+    } else scan(bytes);
+    return writeResult;
+  }
+
+  function scan(bytes) {
     const remaining = Math.max(0, maxLexicalScanBytes - lexicalScanBytes);
     const scanned = bytes.subarray(0, remaining);
     if (scanned.byteLength) {
       lexicalScanBytes += scanned.byteLength;
       addText(decoder.decode(scanned, { stream: true }));
     }
-    return writeResult;
   }
 
   function finish() {
     if (!finished) {
+      if (prefixSize && prefix) {
+        if (dnsBody && prefixSize >= 8) binary = isBinaryPrefix(prefix.subarray(0, prefixSize), true);
+        scan(prefix.subarray(0, prefixSize));
+      }
       addText(decoder.decode());
       if (deepBuffer.length && totalChars <= maxDeepScanChars && !(stopOnHit && hits.length)) {
         const finalWindow = deepBuffer.slice(-DEEP_WINDOW_CHARS);
@@ -180,8 +198,13 @@ export function createRequestFeatureScanner({
   function addFamily(family) {
     if (typeof family === "string" && /^[a-z][a-z0-9-]{0,31}$/.test(family)) {
       families.add(family);
-      if (family === "binary-content" || family === "encoded-content") deepSuppressed = true;
     }
+  }
+
+  function beginBody(isDns = false) {
+    dnsBody = isDns;
+    prefix = new Uint8Array(12);
+    prefixSize = 0;
   }
 
   function snapshot() {
@@ -200,25 +223,49 @@ export function createRequestFeatureScanner({
     });
   }
 
-  return Object.freeze({ write, finish, snapshot, addFamily });
+  return Object.freeze({ write, finish, snapshot, addFamily, beginBody });
+}
+
+function isBinaryPrefix(bytes, dnsBody) {
+  if (bytes[0] === 0x1f && bytes[1] === 0x8b && bytes[2] === 8 && !(bytes[3] & 0xe0)) return true;
+  if ((bytes[0] & 0x0f) === 8 && (bytes[0] >>> 4) <= 7 && (((bytes[0] << 8) | bytes[1]) % 31) === 0) return true;
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+      bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) return true;
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return true;
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38 &&
+      (bytes[4] === 0x37 || bytes[4] === 0x39) && bytes[5] === 0x61) return true;
+  if (bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 3 && bytes[3] === 4) return true;
+  if (bytes[0] === 0 && bytes[1] === 0x61 && bytes[2] === 0x73 && bytes[3] === 0x6d) return true;
+  if (bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46 && bytes[4] === 0x2d) return true;
+  if (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+      bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return true;
+  if (dnsBody && bytes.length >= 8) {
+    const flags = (bytes[2] << 8) | bytes[3];
+    const questions = (bytes[4] << 8) | bytes[5];
+    const answers = (bytes[6] << 8) | bytes[7];
+    return (flags & 0xf800) === 0 && questions === 1 && answers === 0;
+  }
+  return false;
 }
 
 export function createRequestFeatureScannerForRequest(request, options = {}) {
   const scanner = createRequestFeatureScanner(options);
   const url = new URL(request.url);
-  const requestParts = [url.pathname, url.search, request.headers.get("user-agent") || ""];
-  scanner.write(new TextEncoder().encode(requestParts.join("\n")));
-  for (const [name, value] of request.headers)
-    scanner.write(new TextEncoder().encode(`${name}: ${value}\n`));
+  let requestMetadata = `${url.pathname}\n${url.search}\n`;
+  for (const [name, value] of request.headers) requestMetadata += `${name}: ${value}\n`;
+  scanner.write(ENCODER.encode(requestMetadata));
   const userAgent = (request.headers.get("user-agent") || "").toLowerCase();
   if (/\b(?:sqlmap|nikto|nessus|masscan|nmap|acunetix|dirbuster|gobuster|wpscan|zgrab|nuclei)\b/.test(userAgent))
     scanner.addFamily?.("scanner");
   if (request.headers.has("cookie") || request.headers.has("authorization")) scanner.addFamily?.("session");
   const contentType = (request.headers.get("content-type") || "").toLowerCase();
   const contentEncoding = (request.headers.get("content-encoding") || "identity").toLowerCase();
-  if (/^(?:application\/(?:octet-stream|pdf|zip|gzip|x-gzip|wasm|dns-message|x-dns-message)|image\/|video\/|audio\/)/.test(contentType))
+  const binaryHint = /^(?:application\/(?:octet-stream|pdf|zip|gzip|x-gzip|wasm|dns-message|x-dns-message)|image\/|video\/|audio\/)/.test(contentType);
+  if (binaryHint)
     scanner.addFamily?.("binary-content");
   if (contentEncoding && contentEncoding !== "identity") scanner.addFamily?.("encoded-content");
+  if (contentEncoding !== "identity" || binaryHint)
+    scanner.beginBody(/^application\/(?:x-)?dns-message(?:;|$)/.test(contentType));
   return scanner;
 }
 

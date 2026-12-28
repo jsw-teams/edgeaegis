@@ -78,9 +78,9 @@ The design follows established proxy patterns: [OpenResty's concurrency limiter]
 
 ## Shared intelligence service (optional)
 
-Self-host the zero-dependency exchange server with `src/intel-server.js` and configure `sharedIntel` in `aegis.config.js` with separate opt-in flags (`uploadEnabled`, `subscribeEnabled`, `autoApplyMode`).
+Self-host the zero-dependency exchange server with `src/intel-server.js` and configure `sharedIntel` in `aegis.config.js` with separate opt-in flags (`uploadEnabled`, `subscribeEnabled`, `autoApplyMode`). Both signal uploads and feed reads require signed requests from configured nodes; the server replaces submitted `sourceId` values with the authenticated node identity.
 
-When using `high_confidence_block` with subscriptions, set a **separate**, secret `feedSigningSecret` (at least 32 characters) on both the client and exchange server. The server requires configured `nodeKeys` for authenticated uploads; a submitted `sourceId` is replaced with the authenticated node identity so one node cannot claim multiple independent sources. Unsigned or altered feeds are rejected before ingestion. Do not enable network-wide blocking without trusted node credentials and monitoring.
+When using `high_confidence_block` with subscriptions, set a **separate**, secret `feedSigningSecret` (at least 32 characters) on both the client and exchange server. Signed feeds are verified before ingestion. Do not enable network-wide blocking without trusted node credentials and monitoring.
 
 ## Browser challenges
 

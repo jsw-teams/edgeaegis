@@ -1,6 +1,6 @@
 {
   "name": "edgeaegis",
-  "version": "2026.12.61",
+  "version": "2026.12.62",
   "description": "Edge firewall and reverse proxy with the complete native SecLang and OWASP CRS engine.",
   "license": "Apache-2.0",
   "repository": {
@@ -123,7 +123,7 @@
     "bench:crs-feature": "node --expose-gc tools/bench-crs-feature-profile.mjs",
     "build:crs": "node tools/clean-build.mjs && node ./node_modules/typescript/lib/tsc.js -p tsconfig.build.json && node tools/build-crs-bundle.mjs && node tools/build-crs-prefilter-plans.mjs && node ./node_modules/typescript/lib/tsc.js -p tsconfig.build.json && node tools/build-crs-prefilter-plans.mjs --check && node tools/copy-seclang-assets.mjs",
     "test:crs": "node tools/verify-full-crs.mjs",
-    "test:security": "node tools/verify-security-mechanisms.mjs",
+    "test:security": "node tools/verify-security-mechanisms.mjs && node --test tools/intel-server.test.mjs",
     "test:body-stream": "node tools/verify-large-body-buffering.mjs",
     "test:encrypted-cache": "node tools/verify-encrypted-cache.mjs",
     "test:proxy-cache": "node tools/verify-proxy-cache.mjs && node --test tools/verify-proxy-stream.mjs",

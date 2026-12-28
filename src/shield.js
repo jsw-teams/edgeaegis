@@ -1081,7 +1081,7 @@ export function createShield(config = {}, runtime = {}) {
             adaptiveRisk.recordChallengePass(clientIp, Date.now(), riskMeta);
           }
         }
-        if (risk.rateLimited) {
+        if (risk.rateLimited || (risk.challenged && !challengeEngine.enabled)) {
           stats.blockedRateLimit += 1;
           emitEvent({
             type: "adaptive_risk",
@@ -1165,7 +1165,7 @@ export function createShield(config = {}, runtime = {}) {
             }
             bodyBytes = buffered.bytes;
             releaseBodyReservation = buffered.release;
-            if (!wafInspector) bodyText = UTF8_DECODER.decode(bodyBytes);
+            if (!wafInspector || virtualPatchEngine.requiresBody || hasCrsCustomBodyRules) bodyText = UTF8_DECODER.decode(bodyBytes);
           }
         }
 
@@ -1187,7 +1187,7 @@ export function createShield(config = {}, runtime = {}) {
             method: request.method,
             pathname: url.pathname,
             search: url.search,
-            bodyText: bodyBytes && virtualPatchEngine.requiresBody ? UTF8_DECODER.decode(bodyBytes) : bodyText,
+            bodyText,
             userAgent: riskMeta.userAgent,
             headers: virtualPatchEngine.requiresHeaders ? Array.from(request.headers, ([name,value]) => `${name}: ${value}`).join("\n") : "",
             clientIp,
@@ -1253,9 +1253,7 @@ export function createShield(config = {}, runtime = {}) {
           (NATIVE_RULE_ID.test(hit.rule.id) || /^stream-libinjection-(?:sqli|xss)$/.test(hit.rule.id) ||
             PARTIAL_CRS_SIGNAL_ID.test(hit.rule.id)));
         if (!hit && wafInspector && hasCrsCustomRules) {
-          const customBodyText = hasCrsCustomBodyRules && bodyBytes
-            ? UTF8_DECODER.decode(bodyBytes)
-            : "";
+          const customBodyText = hasCrsCustomBodyRules ? bodyText : "";
           hit = waf.inspect({
             pathname: url.pathname,
             search: url.search,
