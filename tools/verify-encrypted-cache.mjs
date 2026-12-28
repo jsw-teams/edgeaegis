@@ -67,4 +67,7 @@ test("encrypted cache rejects unbounded, private, and cookie-bearing responses",
   await assert.rejects(cache.put(request, new Response("answer", {
     headers: { "cache-control": "public, max-age=60", "set-cookie": "user=1" },
   })), /cookie-free/);
+  await assert.rejects(cache.put(request, new Response(new Uint8Array(16 * 1024 * 1024 + 1), {
+    headers: { "cache-control": "public, max-age=60" },
+  })), /limited to 16777216 bytes/);
 });

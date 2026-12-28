@@ -20,6 +20,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run audit:runtime
+      - run: npm test
       - run: npm run test:adaptive
       - run: npm run test:security
       - run: npm run test:body-stream

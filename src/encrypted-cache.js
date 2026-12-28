@@ -2,6 +2,8 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const magic = Uint8Array.of(0x45, 0x41, 0x43, 0x32); // EAC2
 const nonceLength = 12;
+const MAX_BODY_BYTES = 16 * 1024 * 1024;
+const MAX_ENVELOPE_BYTES = MAX_BODY_BYTES + 64 * 1024;
 
 function importEncryptionKey(secret) {
   if (typeof secret !== "string" || encoder.encode(secret).byteLength < 32)
@@ -52,6 +54,35 @@ function hasMagic(bytes) {
   return bytes.length >= magic.length + nonceLength + 16 && magic.every((value, index) => bytes[index] === value);
 }
 
+async function readBoundedResponse(response, limit) {
+  const declared = response.headers.get("content-length");
+  if (declared !== null && /^\d+$/.test(declared) && Number(declared) > limit) {
+    void response.body?.cancel().catch(() => {});
+    return null;
+  }
+  const reader = response.body?.getReader();
+  if (!reader) return new Uint8Array();
+  const chunks = [];
+  let size = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      void reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
 async function discard(cache, request, stored) {
   await stored.body?.cancel().catch(() => {});
   if (typeof cache.delete === "function") {
@@ -74,9 +105,18 @@ export function createEncryptedCache(cache, secret) {
     async match(request) {
       const stored = await cache.match(request);
       if (!stored) return null;
-      const lifetime = stored.headers.get("cache-control") || "";
-      const envelope = new Uint8Array(await stored.arrayBuffer());
-      if (stored.status !== 200 || !hasMagic(envelope) || !lifetime) {
+      if (stored.status !== 200) {
+        await discard(cache, request, stored);
+        return null;
+      }
+      let lifetime;
+      try { lifetime = cacheControl(stored.headers); }
+      catch {
+        await discard(cache, request, stored);
+        return null;
+      }
+      const envelope = await readBoundedResponse(stored, MAX_ENVELOPE_BYTES);
+      if (!envelope || !hasMagic(envelope)) {
         await discard(cache, request, stored);
         return null;
       }
@@ -107,7 +147,9 @@ export function createEncryptedCache(cache, secret) {
       const lifetime = cacheControl(response.headers);
       const headers = new Headers(response.headers);
       headers.delete("content-length");
-      const plaintext = packPayload(new Uint8Array(await response.clone().arrayBuffer()), headers);
+      const body = await readBoundedResponse(response.clone(), MAX_BODY_BYTES);
+      if (!body) throw new RangeError(`Encrypted cache bodies are limited to ${MAX_BODY_BYTES} bytes`);
+      const plaintext = packPayload(body, headers);
       const iv = crypto.getRandomValues(new Uint8Array(nonceLength));
       const ciphertext = new Uint8Array(await crypto.subtle.encrypt({
         name: "AES-GCM", iv, additionalData: additionalData(request, response.status, lifetime),

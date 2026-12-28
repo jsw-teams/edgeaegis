@@ -11,6 +11,22 @@
 const ENCODER = new TextEncoder();
 
 const SENSITIVE_KEY_RE = /(?:cookie|auth|token|secret|password|apikey|api_key|email|phone|ssn|id_card|body|raw|payload)/i;
+const SENSITIVE_VALUE_RE = /(?:\bBearer\s+[A-Za-z0-9._~+/-]+=*|-----BEGIN [A-Z ]+PRIVATE KEY-----|\b(?:sk|pk|ghp|xox[baprs])-[-A-Za-z0-9_]{12,}|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,})/i;
+const MAX_SOURCE_REPUTATION = 1024;
+
+function touchLru(map, key) {
+  if (!map.has(key)) return false;
+  const value = map.get(key);
+  map.delete(key);
+  map.set(key, value);
+  return true;
+}
+
+function setLru(map, key, value, limit) {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > limit) map.delete(map.keys().next().value);
+}
 
 function fnv1aHex(str) {
   let h = 0x811c9dc5;
@@ -48,6 +64,7 @@ export function sanitizeIntelSignal(raw = {}, nodeId = "local", now = Date.now()
     for (const [k, v] of Object.entries(raw.meta)) {
       if (/^(?:__proto__|prototype|constructor)$/i.test(k) || SENSITIVE_KEY_RE.test(k)) continue;
       if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+        if (typeof v === "string" && SENSITIVE_VALUE_RE.test(v)) continue;
         cleanMeta[k.slice(0, 32)] = typeof v === "string" ? v.slice(0, 64) : v;
       }
     }
@@ -143,10 +160,11 @@ export function createSharedIntelClient(config = {}) {
 
   function ingest(rawEntry, now = Date.now()) {
     const entry = sanitizeIntelSignal(rawEntry, rawEntry?.sourceId || "external", now);
-    if (revokedHashes.has(entry.sigHash)) return { accepted: false, reason: "revoked" };
+    pruneRevoked(now);
+    if (touchLru(revokedHashes, entry.sigHash)) return { accepted: false, reason: "revoked" };
     if (entry.lastSeen + entry.ttlMs < now) return { accepted: false, reason: "expired" };
 
-    const rep = sourceReputation.get(entry.sourceId) ?? 0.7;
+    const rep = (touchLru(sourceReputation, entry.sourceId), sourceReputation.get(entry.sourceId) ?? 0.7);
     if (rep < 0.2) return { accepted: false, reason: "low_reputation_source" };
 
     let record = cache.get(entry.sigHash);
@@ -178,22 +196,23 @@ export function createSharedIntelClient(config = {}) {
     const key = String(sigHash || "").toLowerCase();
     if (!/^[a-f0-9]{8,64}$/.test(key)) return false;
     pruneRevoked(now);
-    if (!revokedHashes.has(key) && revokedHashes.size >= maxRevoked) return false;
-    revokedHashes.set(key, now + 7 * 24 * 60 * 60_000);
+    setLru(revokedHashes, key, now + 7 * 24 * 60 * 60_000, maxRevoked);
     cache.delete(key);
     return true;
   }
 
   function adjustReputation(sourceId, delta) {
-    const current = sourceReputation.get(sourceId) ?? 0.7;
-    sourceReputation.set(sourceId, Math.max(0, Math.min(1, current + delta)));
+    const key = String(sourceId || "").slice(0, 64);
+    if (!key || !Number.isFinite(delta)) return;
+    const current = (touchLru(sourceReputation, key), sourceReputation.get(key) ?? 0.7);
+    setLru(sourceReputation, key, Math.max(0, Math.min(1, current + delta)), MAX_SOURCE_REPUTATION);
   }
 
   function lookup(sigHash, now = Date.now()) {
     if (autoApplyMode === "off" || !sigHash) return null;
     pruneRevoked(now);
     const key = String(sigHash).toLowerCase();
-    if (revokedHashes.has(key)) return null;
+    if (touchLru(revokedHashes, key)) return null;
     const record = cache.get(key);
     if (!record) return null;
     if (record.expiresAt < now) {

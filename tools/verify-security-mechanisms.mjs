@@ -133,8 +133,11 @@ import { compileSecLang, executeSecLang } from "../scr/seclang/index.js";
   tuning.recordFalsePositive("198.51.100.88", 56_002);
   const afterTune = tuning.getPolicy();
   assert.equal(afterTune.threshold, beforeTune.threshold + 1);
-  for (const action of Object.keys(beforeTune.actions))
-    assert.equal(afterTune.actions[action], beforeTune.actions[action] + 1, `enforce ${action} cutoff follows false-positive tuning`);
+  for (const action of Object.keys(beforeTune.actions)) {
+    const ceiling = Math.max(beforeTune.maxThreshold, { observe: 4, rateLimit: 8, challenge: 12, block: 18, tempBan: 26 }[action]);
+    assert.equal(afterTune.actions[action], Math.min(ceiling, beforeTune.actions[action] + 1),
+      `enforce ${action} cutoff follows false-positive tuning within its ceiling`);
+  }
 }
 
 // 2. Active security challenge (Web Crypto HMAC-SHA256, key rotation, replay protection)
@@ -158,6 +161,22 @@ import { compileSecLang, executeSecLang } from "../scr/seclang/index.js";
     },
   }), new Uint8Array());
   assert.equal(longNonce.reason, "invalid_nonce");
+  const shortNonce = await challenge.verifyApiSignature(new Request("https://example.com/api", {
+    headers: {
+      "x-edgeaegis-ts": String(Date.now()),
+      "x-edgeaegis-nonce": "short",
+      "x-edgeaegis-sig": "invalid",
+    },
+  }), new Uint8Array());
+  assert.equal(shortNonce.reason, "invalid_nonce");
+  const nonIntegerTimestamp = await challenge.verifyApiSignature(new Request("https://example.com/api", {
+    headers: {
+      "x-edgeaegis-ts": "1700000000.5",
+      "x-edgeaegis-nonce": "nonce-1234",
+      "x-edgeaegis-sig": "invalid",
+    },
+  }), new Uint8Array());
+  assert.equal(nonIntegerTimestamp.reason, "invalid_timestamp");
 
   const issued = await challenge.issueChallenge({
     identity: "198.51.100.5",
@@ -218,6 +237,7 @@ import { compileSecLang, executeSecLang } from "../scr/seclang/index.js";
   spoofed.write(new TextEncoder().encode("1 UNION SELECT password FROM users"));
   const spoofedResult = spoofed.finish();
   assert.ok(spoofedResult.hits.some((hit) => hit.family === "sqli"));
+  assert.ok(!spoofedResult.families.includes("binary-content"));
   assert.ok(deepCalls > 0, "unverified content headers cannot suppress deep inspection");
 
   deepCalls = 0;

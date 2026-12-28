@@ -156,12 +156,13 @@ export function createRequestFeatureScanner({
     if (finished) throw new Error("request feature scanner is already finished");
     const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
     totalBytes += bytes.byteLength;
-    if (prefix) {
+  if (prefix) {
       const take = Math.min(prefix.length - prefixSize, bytes.length);
       prefix.set(bytes.subarray(0, take), prefixSize);
       prefixSize += take;
       if (prefixSize < prefix.length) return writeResult;
       binary = isBinaryPrefix(prefix, dnsBody);
+      if (binary) families.add("binary-content");
       scan(prefix);
       prefix = undefined;
       scan(bytes.subarray(take));
@@ -181,12 +182,14 @@ export function createRequestFeatureScanner({
   function finish() {
     if (!finished) {
       if (prefixSize && prefix) {
-        if (dnsBody && prefixSize >= 8) binary = isBinaryPrefix(prefix.subarray(0, prefixSize), true);
+        binary = isBinaryPrefix(prefix.subarray(0, prefixSize), dnsBody);
+        if (binary) families.add("binary-content");
         scan(prefix.subarray(0, prefixSize));
       }
       addText(decoder.decode());
-      if (deepBuffer.length && totalChars <= maxDeepScanChars && !(stopOnHit && hits.length)) {
-        const finalWindow = deepBuffer.slice(-DEEP_WINDOW_CHARS);
+      if (deepBuffer.length && deepScanChars < maxDeepScanChars && !(stopOnHit && hits.length)) {
+        const remaining = maxDeepScanChars - deepScanChars;
+        const finalWindow = deepBuffer.slice(-Math.min(DEEP_WINDOW_CHARS, remaining));
         inspectDeepWindow(finalWindow);
         deepScanChars += finalWindow.length;
       }
@@ -252,20 +255,18 @@ export function createRequestFeatureScannerForRequest(request, options = {}) {
   const scanner = createRequestFeatureScanner(options);
   const url = new URL(request.url);
   let requestMetadata = `${url.pathname}\n${url.search}\n`;
-  for (const [name, value] of request.headers) requestMetadata += `${name}: ${value}\n`;
+  for (const [name, value] of request.headers) {
+    if (name !== "user-agent") requestMetadata += `${name}: ${value}\n`;
+  }
   scanner.write(ENCODER.encode(requestMetadata));
   const userAgent = (request.headers.get("user-agent") || "").toLowerCase();
   if (/\b(?:sqlmap|nikto|nessus|masscan|nmap|acunetix|dirbuster|gobuster|wpscan|zgrab|nuclei)\b/.test(userAgent))
     scanner.addFamily?.("scanner");
   if (request.headers.has("cookie") || request.headers.has("authorization")) scanner.addFamily?.("session");
   const contentType = (request.headers.get("content-type") || "").toLowerCase();
-  const contentEncoding = (request.headers.get("content-encoding") || "identity").toLowerCase();
-  const binaryHint = /^(?:application\/(?:octet-stream|pdf|zip|gzip|x-gzip|wasm|dns-message|x-dns-message)|image\/|video\/|audio\/)/.test(contentType);
-  if (binaryHint)
-    scanner.addFamily?.("binary-content");
-  if (contentEncoding && contentEncoding !== "identity") scanner.addFamily?.("encoded-content");
-  if (contentEncoding !== "identity" || binaryHint)
-    scanner.beginBody(/^application\/(?:x-)?dns-message(?:;|$)/.test(contentType));
+  // Content headers only choose the DNS framing hint. They never suppress
+  // deep inspection; the first body bytes must prove a binary signature.
+  scanner.beginBody(/^application\/(?:x-)?dns-message(?:;|$)/.test(contentType));
   return scanner;
 }
 

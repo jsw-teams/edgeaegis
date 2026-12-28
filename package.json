@@ -60,7 +60,6 @@
     "README.md",
     "README.zh-CN.md",
     "LICENSE",
-    "NOTICE",
     "esa.jsonc",
     "tools/build-esa.mjs",
     "tools/verify-adaptive-protection.mjs",

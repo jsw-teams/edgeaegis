@@ -47,6 +47,12 @@ test("feed and signal requests require valid node signatures and reject replay",
     const feedHeaders = signedHeaders("GET", "/v1/feed");
     assert.equal((await fetch(`${base}/v1/feed`, { headers: feedHeaders })).status, 200);
     assert.equal((await fetch(`${base}/v1/feed`, { headers: feedHeaders })).status, 401);
+
+    for (const since of ["NaN", "-1", ""]) {
+      const target = `/v1/feed?since=${since}`;
+      const invalidFeed = await fetch(`${base}${target}`, { headers: signedHeaders("GET", target) });
+      assert.equal(invalidFeed.status, 400, `invalid since=${since} must be rejected`);
+    }
   });
 });
 

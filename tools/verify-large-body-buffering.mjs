@@ -137,6 +137,22 @@ boundaryScanner.write(new TextEncoder().encode("SELECT"));
 assert.equal(boundaryScanner.finish().hits[0]?.id, "stream-libinjection-sqli",
   "the bounded overlap must detect a signature split across stream chunks");
 
+let tailWindowLength = 0;
+const tailScanner = createRequestFeatureScanner({
+  maxDeepScanChars: 24,
+  inspectInjectionText(text) {
+    tailWindowLength = text.length;
+    const matched = /union\s+select/i.test(text);
+    return { sqli: { matched, fingerprint: matched ? "TAIL" : "" }, xss: false };
+  },
+});
+tailScanner.write(new TextEncoder().encode("x".repeat(80) + " UNION SELECT"));
+const tailProfile = tailScanner.finish();
+assert.equal(tailProfile.deepScanChars, 24, "the final deep-scan window must use only the remaining budget");
+assert.equal(tailWindowLength, 24);
+assert.equal(tailProfile.hits[0]?.id, "stream-libinjection-sqli",
+  "a signature in the permitted tail window must still be inspected");
+
 // The admission scheduler rotates across size classes instead of allowing one
 // global FIFO to hide short requests behind uploads.
 let releaseGate;

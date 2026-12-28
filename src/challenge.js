@@ -63,7 +63,8 @@ export function createChallengeEngine(config = {}) {
     throw new TypeError("replayStore must implement atomic consumeIfAbsent(nonce, expiresAt)");
 
   const cryptoKeyCache = new Map();
-  const localNonces = new Map(); // nonce -> expiresAt
+  const browserNonces = new Map(); // browser nonce -> expiresAt
+  const apiNonces = new Map(); // API nonce -> expiresAt
   const issuanceRates = new Map(); // identity -> { count, windowStart }
 
   async function getCryptoKey(kid) {
@@ -86,21 +87,21 @@ export function createChallengeEngine(config = {}) {
     }
   }
 
-  function pruneNonces(now) {
-    for (const [nonce, expiresAt] of localNonces)
-      if (expiresAt <= now) localNonces.delete(nonce);
+  function pruneNonces(store, now) {
+    for (const [nonce, expiresAt] of store)
+      if (expiresAt <= now) store.delete(nonce);
   }
 
-  async function consumeNonce(nonce, expiresAt, now) {
+  async function consumeNonce(store, kind, nonce, expiresAt, now) {
     if (replayStore) {
       // An atomic insert-if-absent is required: has()+add() can race across workers.
-      return (await replayStore.consumeIfAbsent(nonce, expiresAt)) === true;
+      return (await replayStore.consumeIfAbsent(`${kind}:${nonce}`, expiresAt)) === true;
     }
-    const existing = localNonces.get(nonce);
+    const existing = store.get(nonce);
     if (existing && existing > now) return false;
-    if (localNonces.size >= maxNonces) pruneNonces(now);
-    if (localNonces.size >= maxNonces) return false;
-    localNonces.set(nonce, expiresAt);
+    if (store.size >= maxNonces) pruneNonces(store, now);
+    if (store.size >= maxNonces) return false;
+    store.set(nonce, expiresAt);
     return true;
   }
 
@@ -155,7 +156,7 @@ export function createChallengeEngine(config = {}) {
     }
 
     if (!payload || !payload.kid || typeof payload.nonce !== "string" || payload.nonce.length > 128 ||
-        !/^[A-Za-z0-9_-]{1,128}$/.test(payload.nonce) || !Number.isFinite(payload.exp)) {
+        !/^[A-Za-z0-9_-]{8,128}$/.test(payload.nonce) || !Number.isFinite(payload.exp)) {
       return { valid: false, reason: "invalid_payload" };
     }
     if (now > payload.exp) return { valid: false, reason: "expired" };
@@ -194,7 +195,7 @@ export function createChallengeEngine(config = {}) {
         bits -= take;
       }
     }
-    const fresh = await consumeNonce(payload.nonce, payload.exp, now);
+    const fresh = await consumeNonce(browserNonces, "browser", payload.nonce, payload.exp, now);
     if (!fresh) return { valid: false, reason: "replayed_nonce" };
 
     return { valid: true, kid: payload.kid, purpose: payload.purpose, expiresAt: payload.exp };
@@ -208,10 +209,11 @@ export function createChallengeEngine(config = {}) {
     const sigHeader = request.headers.get("x-edgeaegis-sig");
     const kid = request.headers.get("x-edgeaegis-kid") || activeKeyId;
     if (!tsHeader || !nonce || !sigHeader) return { valid: false, reason: "missing_api_auth_headers" };
-    if (nonce.length > 128 || !/^[A-Za-z0-9_-]{1,128}$/.test(nonce))
+    if (!/^[A-Za-z0-9._-]{8,128}$/.test(nonce))
       return { valid: false, reason: "invalid_nonce" };
+    if (!/^\d{1,16}$/.test(tsHeader)) return { valid: false, reason: "invalid_timestamp" };
     const ts = Number(tsHeader);
-    if (!Number.isFinite(ts) || Math.abs(now - ts) > apiSkewMs) {
+    if (!Number.isSafeInteger(ts) || Math.abs(now - ts) > apiSkewMs) {
       return { valid: false, reason: "timestamp_out_of_window" };
     }
     let key;
@@ -231,7 +233,7 @@ export function createChallengeEngine(config = {}) {
       return { valid: false, reason: "malformed_signature" };
     }
     if (!timingSafeEqual(expected, provided)) return { valid: false, reason: "bad_signature" };
-    const fresh = await consumeNonce(`api:${kid}:${nonce}`, ts + apiSkewMs + 1, now);
+    const fresh = await consumeNonce(apiNonces, "api", `${kid}:${nonce}`, ts + apiSkewMs + 1, now);
     if (!fresh) return { valid: false, reason: "replayed_nonce" };
     return { valid: true, kid, clientType: "api" };
   }
@@ -246,7 +248,7 @@ export function createChallengeEngine(config = {}) {
     getStats: () => ({
       enabled,
       activeKeyId,
-      cachedNonces: localNonces.size,
+      cachedNonces: browserNonces.size + apiNonces.size,
       trackedIssuanceKeys: issuanceRates.size,
       nonJsPolicy,
     }),

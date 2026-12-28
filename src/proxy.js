@@ -75,6 +75,8 @@ function targetUrlFor(targetBase, requestUrl, route) {
   const basePath = targetBase.pathname === "/" ? "" : targetBase.pathname.replace(/\/+$/, "");
   const result = new URL(basePath + suffix + requestUrl.search, targetBase.origin);
   if (result.origin !== targetBase.origin) throw new Error("invalid_upstream_url");
+  if (basePath && result.pathname !== basePath && !result.pathname.startsWith(`${basePath}/`))
+    throw new Error("upstream_path_escaped_base_path");
   return result;
 }
 

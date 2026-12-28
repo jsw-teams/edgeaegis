@@ -533,7 +533,10 @@ export function createAdaptiveRisk(config = {}) {
       if (next > policy.threshold) {
         if (policy.mode === "enforce") {
           const increase = next - policy.threshold;
-          for (const action of Object.keys(DEFAULT_ACTIONS)) policy.actions[action] += increase;
+          for (const action of Object.keys(DEFAULT_ACTIONS)) {
+            const ceiling = Math.max(policy.maxThreshold, DEFAULT_ACTIONS[action]);
+            policy.actions[action] = clamp(policy.actions[action] + increase, 0, ceiling);
+          }
         }
         policy.threshold = next;
       }

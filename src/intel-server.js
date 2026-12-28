@@ -113,8 +113,11 @@ export function createIntelServer(options = {}) {
       if (!verifyNodeSig(nodeId, "GET", `${url.pathname}${url.search}`, timestamp, nonce, "", sig, now) ||
           !consumeRequestNonce(nodeId, nonce, Number(timestamp) + requestSkewMs + 1, now))
         return sendJson(res, 401, { error: "invalid_signature" });
+      const sinceText = url.searchParams.get("since");
+      const since = sinceText === null ? 0 : Number(sinceText);
+      if ((sinceText !== null && !sinceText.trim()) || !Number.isFinite(since) || since < 0)
+        return sendJson(res, 400, { error: "invalid_since" });
       pruneRevoked(now);
-      const since = Number(url.searchParams.get("since") || 0);
       const list = [];
       for (const [k, v] of signals) {
         if (v.lastSeen + v.ttlMs < now) {

@@ -6,6 +6,8 @@ const EVIDENCE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$/;
 const MAX_REPLY_BYTES = 16 * 1024;
 const MAX_REQUEST_BYTES = 4096;
 const encoder = new TextEncoder();
+const hmacKeys = new Map();
+const MAX_HMAC_KEYS = 64;
 
 function hex(bytes) {
   return Array.from(bytes, (value) => value.toString(16).padStart(2, "0")).join("");
@@ -14,8 +16,24 @@ function hex(bytes) {
 async function sign(secret, timestamp, body) {
   const subtle = globalThis.crypto?.subtle;
   if (!subtle) throw new Error("webcrypto_unavailable");
-  const key = await subtle.importKey("raw", encoder.encode(secret),
-    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  let key = hmacKeys.get(secret);
+  if (key) {
+    hmacKeys.delete(secret);
+    hmacKeys.set(secret, key);
+  } else {
+    const pending = subtle.importKey("raw", encoder.encode(secret),
+      { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    hmacKeys.set(secret, pending);
+    while (hmacKeys.size > MAX_HMAC_KEYS) hmacKeys.delete(hmacKeys.keys().next().value);
+    try {
+      key = await pending;
+      if (hmacKeys.get(secret) === pending) hmacKeys.set(secret, key);
+    } catch (error) {
+      if (hmacKeys.get(secret) === pending) hmacKeys.delete(secret);
+      throw error;
+    }
+  }
+  key = await key;
   const signature = await subtle.sign("HMAC", key, encoder.encode(`${timestamp}.${body}`));
   return `sha256=${hex(new Uint8Array(signature))}`;
 }
