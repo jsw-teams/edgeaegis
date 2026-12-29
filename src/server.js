@@ -57,6 +57,25 @@ export function resolveNodeClientIp(req, trustedProxyCidrs = []) {
   return current;
 }
 
+export function resolveNodeClientLocation(req, trustedProxyCidrs = []) {
+  let networks;
+  try {
+    networks = Array.isArray(trustedProxyCidrs) && trustedProxyCidrs.every((entry) =>
+      Array.isArray(entry) && entry.length === 2 && entry[0]?.bytes)
+      ? trustedProxyCidrs
+      : compileTrustedProxies(trustedProxyCidrs);
+  } catch { return undefined; }
+  let peer;
+  try { peer = parseIp(req.socket?.remoteAddress || ""); }
+  catch { return undefined; }
+  if (!isTrustedProxy(peer.toString(), networks)) return undefined;
+  const country = typeof req.headers?.["cf-ipcountry"] === "string" ? req.headers["cf-ipcountry"].trim().toUpperCase() : "";
+  if (country !== "CN") return "GL";
+  const region = typeof req.headers?.["cf-region-code"] === "string" ? req.headers["cf-region-code"].trim().toUpperCase() : "";
+  const match = /^(?:CN-)?([A-Z0-9]{1,3})$/.exec(region);
+  return match ? `CN-${match[1]}` : "CN";
+}
+
 function waitForDrain(res, req) {
   return new Promise((resolve, reject) => {
     const cleanup = () => {
@@ -216,6 +235,9 @@ export function startNodeServer(shield, options = {}) {
         for (let i = 0; i < req.rawHeaders.length; i += 2) {
           headers.append(req.rawHeaders[i], req.rawHeaders[i + 1]);
         }
+        headers.delete("x-client-location");
+        const clientLocation = resolveNodeClientLocation(req, trustedProxyCidrs);
+        if (clientLocation) headers.set("x-client-location", clientLocation);
 
         const method = req.method || "GET";
         const init = { method, headers, signal: abortController.signal };

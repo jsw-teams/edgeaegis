@@ -3,11 +3,14 @@
  * EdgeAegis 配置与构建 CLI
  * 命令：init | dev | start | build [platform] | doctor | bench
  */
-import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { readFile, writeFile, mkdir, access } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createShield } from "./shield.js";
 import { startNodeServer } from "./server.js";
+import { parseNginxConfig } from "./nginx-config.js";
+import { createLuaFileHandler } from "./lua-functions.js";
 import { getTrustedClientIp, supportedClientIpPlatforms } from "./client-ip.js";
 import { isSupportedNodeVersion } from "./node-version.js";
 import healthFn from "../functions/health.js";
@@ -16,6 +19,20 @@ const [, , command = "help", arg1] = process.argv;
 
 async function loadUserConfig() {
   const cfgPath = resolve(process.cwd(), process.env.EDGEAEGIS_CONFIG || "aegis.config.js");
+  if (cfgPath.endsWith(".config")) {
+    const source = await readFile(cfgPath, "utf8");
+    const overlay = await parseNginxConfig(source, { baseDir: dirname(cfgPath) });
+    const defaultPolicyPath = resolve(dirname(fileURLToPath(import.meta.url)), "..", "aegis.config.js");
+    const policyModule = await import(pathToFileURL(defaultPolicyPath).href);
+    const policy = policyModule.default || policyModule;
+    const { policy: policyOverrides, ...ingress } = overlay;
+    return {
+      ...policy,
+      ...policyOverrides,
+      ...ingress,
+      listen: { ...policy.listen, ...ingress.listen },
+    };
+  }
   const mod = await import(pathToFileURL(cfgPath).href);
   return mod.default || mod;
 }
@@ -41,6 +58,16 @@ async function createConfiguredShield(config, runtime = {}) {
   return createShield(config, { ...runtime, ...(wafInspector ? { wafInspector } : {}) });
 }
 
+function configuredFunctions(config) {
+  const functions = { health: healthFn };
+  for (const entry of config.luaFunctions || []) {
+    if (!entry || typeof entry.name !== "string" || typeof entry.path !== "string")
+      throw new TypeError("Invalid Lua function entry");
+    functions[entry.name] = createLuaFileHandler(entry.path, { luaBinary: config.luaInterpreter || "/usr/bin/lua" });
+  }
+  return functions;
+}
+
 async function runServer(isDev) {
   const config = await loadUserConfig();
   let tls;
@@ -59,7 +86,7 @@ async function runServer(isDev) {
   const htmlErrors = { ...(await loadHtmlErrors()), ...(config.errorPages || {}) };
   const shield = await createConfiguredShield(config, {
     htmlErrors,
-    functions: { health: healthFn },
+    functions: configuredFunctions(config),
     onEvent: (ev) => {
       const ts = new Date().toISOString();
       console.log(`[EdgeAegis ${ts}] ${ev.type} ip=${ev.ip} path=${ev.path} detail=${ev.ruleId || ev.reason || ev.errorName || ""}`);
@@ -164,6 +191,14 @@ async function runDoctor() {
   console.log(`Node.js 版本: ${process.version} (${supported ? "OK" : "需要 >=20.19.0"})`);
   try {
     const cfg = await loadUserConfig();
+    const { createRouter } = await import("./router.js");
+    createRouter(cfg.routes || []);
+    if (cfg.listen?.tls) {
+      await readFile(resolve(process.cwd(), cfg.listen.tls.keyFile));
+      await readFile(resolve(process.cwd(), cfg.listen.tls.certFile));
+    }
+    for (const entry of cfg.luaFunctions || []) await access(entry.path);
+    if (cfg.luaFunctions?.length) await access(cfg.luaInterpreter, process.platform === "win32" ? 0 : fsConstants.X_OK);
     console.log(`配置校验: OK (已加载 ${cfg.routes?.length || 0} 条路由，WAF=${cfg.waf?.enabled !== false ? "开启" : "关闭"})`);
   } catch (err) {
     console.error("配置校验失败:", err.message);
@@ -188,16 +223,16 @@ switch (command) {
     await runBench();
     break;
   case "init":
-    console.log("当前目录已包含 aegis.config.js，直接修改其中的 routes 即可运行 npm run dev。");
+    console.log("使用 Nginx 风格的 .config 文件配置监听、路由、WAF、限流和内部 Lua 函数；通过 EDGEAEGIS_CONFIG 指定配置文件。");
     break;
   default:
     console.log(`EdgeAegis — 轻量边缘 WAF 与反向代理
 
 常用命令:
-  npm run dev               启动本地开发防护服务 (127.0.0.1:8787)
-  npm run start             启动生产环境高并发服务 (0.0.0.0:8787)
-  npm run build [platform]  生成边缘部署入口 (${supportedClientIpPlatforms.join("/")})
-  npm run doctor            检查运行环境与配置文件
-  npm run bench             运行 10,000 次请求内存与 CPU 基准测试
-  npm test                  审计运行时依赖、构建 CRS 并校验完整规则库`);
+  edgeaegis start            启动服务
+  edgeaegis doctor           检查运行环境与配置文件
+  edgeaegis build <platform> 生成边缘部署入口 (${supportedClientIpPlatforms.join("/")})
+  edgeaegis bench            运行请求内存与 CPU 基准
+
+通过 EDGEAEGIS_CONFIG=/path/to/service.config 指定 Nginx 风格配置文件。`);
 }

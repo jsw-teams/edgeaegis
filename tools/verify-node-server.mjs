@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { createServer } from "node:http";
 import { connect } from "node:net";
+import { PassThrough } from "node:stream";
 import test from "node:test";
+import { parseNginxConfig } from "../src/nginx-config.js";
+import { createLuaFileHandler } from "../src/lua-functions.js";
 import { createShield } from "../src/shield.js";
 import { startNodeServer } from "../src/server.js";
 
@@ -111,4 +115,63 @@ test("Node ingress validates TLS and WebSocket configuration before listening", 
   assert.throws(() => startNodeServer(createTestShield(), {
     webSocketProxies: [{ host: "api.example.test", path: "/connect", target: "file:///etc/passwd" }],
   }), /HTTP\(S\) URL/);
+});
+
+test("Nginx-style config builds HTTP routes and loads internal functions only from .lua files", async () => {
+  const config = await parseNginxConfig(`
+    http {
+      lua_interpreter /usr/bin/lua;
+      server {
+        listen 127.0.0.1:8787;
+        server_name api.example.test;
+        location = /health { health_check on; }
+        location = /internal { content_by_lua_file functions/health.lua; }
+        location = /connect/dquery { proxy_pass http://127.0.0.1:18081/connect/dquery; }
+      }
+    }
+  `, { baseDir: "C:/edgeaegis-test" });
+  assert.deepEqual(config.publicHosts, ["api.example.test"]);
+  assert.deepEqual(config.listen.httpPorts, [8787]);
+  assert.equal(config.routes.find((route) => route.pattern.endsWith("/internal")).target, "function:lua.1");
+  assert.match(config.luaFunctions[0].path, /edgeaegis-test[\\/]functions[\\/]health\.lua$/);
+  const dquery = config.routes.find((route) => route.pattern.endsWith("/connect/dquery"));
+  assert.equal(dquery.target, "http://127.0.0.1:18081/connect/dquery");
+  assert.equal(dquery.stripPrefix, true);
+
+  await assert.rejects(() => parseNginxConfig(`http { server { listen 127.0.0.1:8787; server_name api.example.test; location = /bad { content_by_lua_file functions/bad.js; } } }`), /must use the \.lua extension/);
+});
+
+test("Lua function handler runs the process boundary and preserves binary response bytes", async () => {
+  const requestBody = Buffer.from([0x00, 0xff, 0x10]);
+  const responseBody = Buffer.from([0x00, 0xff, 0x81, 0x0a]);
+  let source;
+  let receivedBody;
+  const spawnImpl = (_binary, args) => {
+    source = args[1];
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => true;
+    const chunks = [];
+    child.stdin.on("data", (chunk) => chunks.push(chunk));
+    child.stdin.once("finish", () => {
+      receivedBody = Buffer.concat(chunks);
+      child.stdout.once("end", () => child.emit("close", 0));
+      child.stdout.end(Buffer.concat([
+        Buffer.from("\x1eEDGEAEGIS\x1e201\nH\tcontent-type\tapplication/octet-stream\n\x1eBODY\x1e\n"),
+        responseBody,
+      ]));
+      child.stderr.end();
+    });
+    return child;
+  };
+  const handler = createLuaFileHandler("/srv/edgeaegis/functions/dquery.lua", { luaBinary: "/usr/bin/lua", spawnImpl });
+  const response = await handler(new Request("http://api.example.test/dquery?name=example.com", { method: "POST", body: requestBody }));
+  assert.equal(response.status, 201);
+  assert.equal(response.headers.get("content-type"), "application/octet-stream");
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), responseBody);
+  assert.deepEqual(receivedBody, requestBody);
+  assert.match(source, /local file="\/srv\/edgeaegis\/functions\/dquery\.lua"/);
+  assert.match(source, /pcall\(dofile,file\)/);
 });
