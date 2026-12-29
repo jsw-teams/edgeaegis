@@ -9,6 +9,27 @@ Cloudflare, ESA, EdgeOne, Vercel, Netlify, and Node.js share the complete SecLan
 - Node.js 20.19+ for the full SecLang/CRS engine and Node server.
 - Node.js 22.12+ for Cloudflare Wrangler builds.
 
+## Node.js TLS and WebSocket ingress
+
+The Node server can bind HTTP and HTTPS listeners from one config and proxy an exact WebSocket path after the normal EdgeAegis request checks. For Cloudflare's default proxy ports, configure `httpPorts` as `80, 8080, 8880, 2052, 2082, 2086, 2095` and `httpsPorts` as `443, 2053, 2083, 2087, 2096, 8443`. HTTPS listeners require `listen.tls.keyFile` and `listen.tls.certFile`.
+
+```js
+listen: {
+  host: "0.0.0.0",
+  httpPorts: [80, 8080, 8880, 2052, 2082, 2086, 2095],
+  httpsPorts: [443, 2053, 2083, 2087, 2096, 8443],
+  tls: { keyFile: "/etc/ssl/site/privkey.pem", certFile: "/etc/ssl/site/fullchain.pem" }
+},
+routes: [
+  { pattern: "api.example.com/socket", target: "function:health", methods: ["GET"], adaptiveId: false }
+],
+webSocketProxies: [
+  { host: "api.example.com", path: "/socket", target: "http://127.0.0.1:10001/ws" }
+]
+```
+
+The WebSocket target is fixed in config; EdgeAegis checks the HTTP upgrade through the shield before opening the tunnel. It computes the client-facing `Sec-WebSocket-Accept` from the request key, so the upstream only needs to return a valid `101` upgrade. Keep application listeners bound to loopback and expose the EdgeAegis listener. When Cloudflare proxying is enabled, use Cloudflare's current origin IP ranges in `trustedProxyCidrs` and the host firewall.
+
 ## Local verification
 
 ```sh

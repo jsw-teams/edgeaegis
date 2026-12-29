@@ -15,7 +15,7 @@ import healthFn from "../functions/health.js";
 const [, , command = "help", arg1] = process.argv;
 
 async function loadUserConfig() {
-  const cfgPath = resolve(process.cwd(), "aegis.config.js");
+  const cfgPath = resolve(process.cwd(), process.env.EDGEAEGIS_CONFIG || "aegis.config.js");
   const mod = await import(pathToFileURL(cfgPath).href);
   return mod.default || mod;
 }
@@ -43,6 +43,19 @@ async function createConfiguredShield(config, runtime = {}) {
 
 async function runServer(isDev) {
   const config = await loadUserConfig();
+  let tls;
+  if (config.listen?.tls !== undefined && config.listen.tls !== false) {
+    const tlsConfig = config.listen.tls;
+    if (!tlsConfig || typeof tlsConfig !== "object" || typeof tlsConfig.keyFile !== "string" || typeof tlsConfig.certFile !== "string")
+      throw new TypeError("listen.tls must define keyFile and certFile paths");
+    const minVersion = tlsConfig.minVersion || "TLSv1.2";
+    if (!new Set(["TLSv1.2", "TLSv1.3"]).has(minVersion)) throw new TypeError("listen.tls.minVersion must be TLSv1.2 or TLSv1.3");
+    tls = {
+      key: await readFile(resolve(process.cwd(), tlsConfig.keyFile)),
+      cert: await readFile(resolve(process.cwd(), tlsConfig.certFile)),
+      minVersion,
+    };
+  }
   const htmlErrors = { ...(await loadHtmlErrors()), ...(config.errorPages || {}) };
   const shield = await createConfiguredShield(config, {
     htmlErrors,
@@ -55,17 +68,40 @@ async function runServer(isDev) {
 
   const port = Number(process.env.PORT || config.listen?.port || 8787);
   const host = process.env.HOST || config.listen?.host || (isDev ? "127.0.0.1" : "0.0.0.0");
-  const instance = await startNodeServer(shield, {
-    host,
-    port,
-    trustedProxyCidrs: config.listen?.trustedProxyCidrs || config.trustedProxyCidrs || [],
-  });
-  console.log(`EdgeAegis (${isDev ? "dev" : "prod"}) 已启动 -> http://${instance.host}:${instance.port}`);
-  console.log(`健康检查端点 -> http://${instance.host}:${instance.port}/health`);
+  const httpPorts = config.listen?.httpPorts || [port];
+  const httpsPorts = config.listen?.httpsPorts || [];
+  if (!Array.isArray(httpPorts) || !Array.isArray(httpsPorts) || httpPorts.length + httpsPorts.length > 32 ||
+      [...httpPorts, ...httpsPorts].some((value) => !Number.isSafeInteger(value) || value < 1 || value > 65535) ||
+      new Set([...httpPorts, ...httpsPorts]).size !== httpPorts.length + httpsPorts.length)
+    throw new TypeError("listen.httpPorts and listen.httpsPorts must be arrays of unique valid ports");
+  if (httpsPorts.length && !tls) throw new TypeError("listen.httpsPorts requires listen.tls keyFile and certFile");
+  const listeners = [];
+  try {
+    for (const [scheme, ports] of [["http", httpPorts], ["https", httpsPorts]]) {
+      for (const listenPort of ports) {
+        const instance = await startNodeServer(shield, {
+          host,
+          port: listenPort,
+          requestTimeoutMs: config.listen?.requestTimeoutMs,
+          trustedProxyCidrs: config.listen?.trustedProxyCidrs || config.trustedProxyCidrs || [],
+          webSocketProxies: config.webSocketProxies || [],
+          ...(scheme === "https" ? { tls } : {}),
+        });
+        listeners.push({ scheme, ...instance });
+      }
+    }
+  } catch (error) {
+    await Promise.all(listeners.map(({ close }) => close()));
+    throw error;
+  }
+  console.log(`EdgeAegis (${isDev ? "dev" : "prod"}) 已启动 -> ${listeners.map(({ scheme, port: listenPort }) => `${scheme}:${listenPort}`).join(", ")}`);
 
+  let stopping = false;
   const shutdown = async () => {
+    if (stopping) return;
+    stopping = true;
     console.log("\n正在优雅关闭 EdgeAegis...");
-    await instance.close();
+    await Promise.all(listeners.map(({ close }) => close()));
     process.exit(0);
   };
   process.on("SIGINT", shutdown);

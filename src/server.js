@@ -4,8 +4,10 @@
  * - 流式读写响应体，避免大文件占满堆内存
  * - 支持 SIGINT / SIGTERM 优雅停机
  */
-import { createServer } from "node:http";
+import { createServer as createHttpServer, request as httpRequest, STATUS_CODES } from "node:http";
+import { createServer as createHttpsServer, request as httpsRequest } from "node:https";
 import { Readable } from "node:stream";
+import { createHash } from "node:crypto";
 import { isIpInCidr, parseCidr, parseIp } from "./ip-address.js";
 
 function normalizeIp(value) {
@@ -74,18 +76,123 @@ function waitForDrain(res, req) {
   });
 }
 
+const WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+function compileWebSocketProxies(routes = []) {
+  if (!Array.isArray(routes) || routes.length > 128) throw new TypeError("webSocketProxies must be an array with at most 128 entries");
+  return routes.map(({ host, path, target, timeoutMs = 5000 }) => {
+    if (typeof host !== "string" || !/^[A-Za-z0-9.-]{1,253}$/.test(host) ||
+        typeof path !== "string" || !path.startsWith("/") || path.length > 2048 || /[?#]/.test(path))
+      throw new TypeError("webSocketProxies requires an exact host and path");
+    const upstream = new URL(target);
+    if (!/^https?:$/.test(upstream.protocol) || upstream.username || upstream.password || upstream.search || upstream.hash)
+      throw new TypeError("webSocketProxies.target must be an HTTP(S) URL");
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 120000)
+      throw new RangeError("webSocketProxies.timeoutMs must be from 100 to 120000");
+    return { host: host.toLowerCase(), path, target: upstream, timeoutMs };
+  });
+}
+
+function webSocketRoute(routes, req) {
+  try {
+    if (typeof req.headers.host !== "string" || /[@/\\?#]/.test(req.headers.host)) return undefined;
+    const url = new URL(req.url, "http://" + req.headers.host);
+    if (url.username || url.password) return undefined;
+    return routes.find((route) => route.host === url.hostname.toLowerCase() && route.path === url.pathname);
+  } catch { return undefined; }
+}
+
+function validWebSocket(req) {
+  const key = req.headers["sec-websocket-key"];
+  return req.method === "GET" && String(req.headers.upgrade).toLowerCase() === "websocket" &&
+    req.headers["sec-websocket-version"] === "13" &&
+    String(req.headers.connection).split(",").some((part) => part.trim().toLowerCase() === "upgrade") &&
+    typeof key === "string" && /^[A-Za-z0-9+/]{22}==$/.test(key) &&
+    Buffer.from(key, "base64").toString("base64") === key && Buffer.from(key, "base64").length === 16;
+}
+
+function rejectUpgrade(socket, status, headers = {}) {
+  if (socket.destroyed) return;
+  const lines = ["HTTP/1.1 " + status + " " + (STATUS_CODES[status] || "Error"), "Connection: close"];
+  if (headers["retry-after"]) lines.push("Retry-After: " + headers["retry-after"]);
+  lines.push("Content-Length: 0", "", "");
+  socket.end(lines.join("\r\n"));
+}
+
+function proxyWebSocket(req, socket, head, route, clientIp, encrypted) {
+  const source = new URL(req.url, "http://" + req.headers.host);
+  const target = route.target;
+  const headers = { host: req.headers.host || target.host, connection: "Upgrade", upgrade: "websocket", "x-forwarded-for": clientIp };
+  for (const name of ["user-agent", "origin", "cookie", "authorization", "sec-websocket-key", "sec-websocket-version", "sec-websocket-protocol", "sec-websocket-extensions"])
+    if (typeof req.headers[name] === "string") headers[name] = req.headers[name];
+  headers["x-forwarded-proto"] = encrypted ? "https" : "http";
+  const upstreamRequest = (target.protocol === "https:" ? httpsRequest : httpRequest)({
+    hostname: target.hostname,
+    port: target.port || undefined,
+    path: target.pathname + source.search,
+    method: "GET",
+    headers,
+    agent: false,
+    timeout: route.timeoutMs,
+  });
+  let settled = false;
+  const fail = () => {
+    if (settled) return;
+    settled = true;
+    rejectUpgrade(socket, 502);
+  };
+  upstreamRequest.setTimeout(route.timeoutMs, () => upstreamRequest.destroy(new Error("websocket_upstream_timeout")));
+  upstreamRequest.once("upgrade", (response, upstream, upstreamHead) => {
+    if (settled) { upstream.destroy(); return; }
+    const upgraded = response.statusCode === 101 &&
+      String(response.headers.upgrade).toLowerCase() === "websocket" &&
+      String(response.headers.connection).toLowerCase().split(",").some((part) => part.trim() === "upgrade");
+    if (!upgraded || socket.destroyed) { settled = true; upstream.destroy(); rejectUpgrade(socket, 502); return; }
+    settled = true;
+    const accept = createHash("sha1").update(req.headers["sec-websocket-key"] + WEBSOCKET_GUID).digest("base64");
+    const responseLines = ["HTTP/1.1 101 Switching Protocols", "Connection: Upgrade", "Upgrade: websocket", "Sec-WebSocket-Accept: " + accept];
+    for (const name of ["sec-websocket-protocol", "sec-websocket-extensions"]) {
+      const value = response.headers[name];
+      if (typeof value === "string" && !/[\r\n]/.test(value)) responseLines.push(name + ": " + value);
+    }
+    socket.write(responseLines.join("\r\n") + "\r\n\r\n");
+    if (upstreamHead.length) socket.write(upstreamHead);
+    if (head.length) upstream.write(head);
+    socket.once("close", () => upstream.destroy());
+    upstream.once("close", () => socket.end());
+    socket.pipe(upstream);
+    upstream.pipe(socket);
+  });
+  upstreamRequest.once("response", (response) => { response.destroy(); fail(); });
+  upstreamRequest.once("error", fail);
+  socket.once("close", () => upstreamRequest.destroy());
+  upstreamRequest.end();
+}
+
 export function startNodeServer(shield, options = {}) {
   const host = options.host || "127.0.0.1";
   const port = options.port ?? 8787;
   const trustedProxyCidrs = compileTrustedProxies(options.trustedProxyCidrs || []);
+  const webSocketProxies = compileWebSocketProxies(options.webSocketProxies || []);
+  const tls = options.tls;
+  const requestTimeoutMs = options.requestTimeoutMs ?? 15000;
+  if (!Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs < 1000 || requestTimeoutMs > 1800000)
+    throw new RangeError("requestTimeoutMs must be an integer from 1000 to 1800000");
+  if (tls !== undefined && (!tls || typeof tls !== "object" || !tls.key || !tls.cert))
+    throw new TypeError("tls must provide both key and cert when enabled");
 
+  const createServer = tls ? createHttpsServer : createHttpServer;
+  const serverOptions = {
+    ...(tls || {}),
+    minVersion: tls?.minVersion || "TLSv1.2",
+    maxHeaderSize: 16384,
+    requestTimeout: requestTimeoutMs,
+    headersTimeout: 10000,
+    keepAliveTimeout: 5000
+  };
+  const activeUpgrades = new Set();
   const server = createServer(
-    {
-      maxHeaderSize: 16384,
-      requestTimeout: 15000,
-      headersTimeout: 10000,
-      keepAliveTimeout: 5000
-    },
+    serverOptions,
     async (req, res) => {
       const abortController = new AbortController();
       let reader;
@@ -167,6 +274,34 @@ export function startNodeServer(shield, options = {}) {
     }
   );
 
+  server.on("upgrade", async (req, socket, head) => {
+    activeUpgrades.add(socket);
+    socket.once("close", () => activeUpgrades.delete(socket));
+    const route = webSocketRoute(webSocketProxies, req);
+    if (!route) { rejectUpgrade(socket, 404); return; }
+    if (!validWebSocket(req)) { rejectUpgrade(socket, 400); return; }
+    const controller = new AbortController();
+    socket.once("close", () => controller.abort());
+    try {
+      const requestHost = req.headers.host || `${host}:${port}`;
+      const scheme = tls ? "https" : "http";
+      const headers = new Headers();
+      for (let index = 0; index < req.rawHeaders.length; index += 2)
+        headers.append(req.rawHeaders[index], req.rawHeaders[index + 1]);
+      const webRequest = new Request(`${scheme}://${requestHost}${req.url}`, { method: "GET", headers, signal: controller.signal });
+      const clientIp = resolveNodeClientIp(req, trustedProxyCidrs);
+      const response = await shield.handle(webRequest, { clientIp });
+      if (socket.destroyed) return;
+      if (response.status < 200 || response.status >= 300) {
+        rejectUpgrade(socket, response.status, { "retry-after": response.headers.get("retry-after") });
+        return;
+      }
+      proxyWebSocket(req, socket, head, route, clientIp, Boolean(tls));
+    } catch {
+      if (!socket.destroyed) rejectUpgrade(socket, 400);
+    }
+  });
+
   // 高并发连接队列上限
   server.maxConnections = options.maxConnections ?? 4096;
 
@@ -176,7 +311,9 @@ export function startNodeServer(shield, options = {}) {
       const addr = server.address();
       const close = () =>
         new Promise((done) => {
+          for (const socket of activeUpgrades) socket.destroy();
           server.close(() => done());
+          server.closeAllConnections?.();
         });
       resolve({
         server,
