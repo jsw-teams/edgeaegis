@@ -26,7 +26,7 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - run: npm ci --no-audit --no-fund
+      - run: npm install --no-package-lock --no-audit --no-fund
       - name: Fetch and strictly validate the latest upstream bundle
         env:
           GH_TOKEN: ${{ github.token }}
