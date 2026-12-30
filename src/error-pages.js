@@ -48,7 +48,7 @@ export const ERROR_MESSAGES = Object.freeze({
   }),
 });
 
-export const ERROR_CSP = "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; style-src 'unsafe-inline'";
+export const ERROR_CSP = "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'sha256-fxCESEQrGFVFR5y6oHrDbvcz6TEL+KJel1H4DyODI4Q='; style-src 'unsafe-inline'";
 
 function escapeHtml(value) {
   return String(value ?? "").replace(/[&<>"']/g, (character) => ({

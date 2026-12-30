@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { connect } from "node:net";
-import { PassThrough } from "node:stream";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { parseNginxConfig } from "../src/nginx-config.js";
 import { createLuaFileHandler } from "../src/lua-functions.js";
@@ -120,7 +121,6 @@ test("Node ingress validates TLS and WebSocket configuration before listening", 
 test("Nginx-style config builds HTTP routes and loads internal functions only from .lua files", async () => {
   const config = await parseNginxConfig(`
     http {
-      lua_interpreter /usr/bin/lua;
       server {
         listen 127.0.0.1:8787;
         server_name api.example.test;
@@ -141,37 +141,17 @@ test("Nginx-style config builds HTTP routes and loads internal functions only fr
   await assert.rejects(() => parseNginxConfig(`http { server { listen 127.0.0.1:8787; server_name api.example.test; location = /bad { content_by_lua_file functions/bad.js; } } }`), /must use the \.lua extension/);
 });
 
-test("Lua function handler runs the process boundary and preserves binary response bytes", async () => {
-  const requestBody = Buffer.from([0x00, 0xff, 0x10]);
-  const responseBody = Buffer.from([0x00, 0xff, 0x81, 0x0a]);
-  let source;
-  let receivedBody;
-  const spawnImpl = (_binary, args) => {
-    source = args[1];
-    const child = new EventEmitter();
-    child.stdin = new PassThrough();
-    child.stdout = new PassThrough();
-    child.stderr = new PassThrough();
-    child.kill = () => true;
-    const chunks = [];
-    child.stdin.on("data", (chunk) => chunks.push(chunk));
-    child.stdin.once("finish", () => {
-      receivedBody = Buffer.concat(chunks);
-      child.stdout.once("end", () => child.emit("close", 0));
-      child.stdout.end(Buffer.concat([
-        Buffer.from("\x1eEDGEAEGIS\x1e201\nH\tcontent-type\tapplication/octet-stream\n\x1eBODY\x1e\n"),
-        responseBody,
-      ]));
-      child.stderr.end();
-    });
-    return child;
-  };
-  const handler = createLuaFileHandler("/srv/edgeaegis/functions/dquery.lua", { luaBinary: "/usr/bin/lua", spawnImpl });
-  const response = await handler(new Request("http://api.example.test/dquery?name=example.com", { method: "POST", body: requestBody }));
-  assert.equal(response.status, 201);
-  assert.equal(response.headers.get("content-type"), "application/octet-stream");
-  assert.deepEqual(Buffer.from(await response.arrayBuffer()), responseBody);
-  assert.deepEqual(receivedBody, requestBody);
-  assert.match(source, /local file="\/srv\/edgeaegis\/functions\/dquery\.lua"/);
-  assert.match(source, /pcall\(dofile,file\)/);
+test("Lua function handler runs inside EdgeAegis without a system Lua executable", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "edgeaegis-lua-"));
+  const filePath = join(directory, "dquery.lua");
+  try {
+    await writeFile(filePath, 'ngx.status = 201\nngx.header["content-type"] = "text/plain; charset=utf-8"\nngx.print("received:", ngx.req.get_body_data())\n');
+    const handler = createLuaFileHandler(filePath);
+    const response = await handler(new Request("http://api.example.test/dquery?name=example.com", { method: "POST", body: "query" }));
+    assert.equal(response.status, 201);
+    assert.equal(response.headers.get("content-type"), "text/plain; charset=utf-8");
+    assert.equal(await response.text(), "received:query");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });

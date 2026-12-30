@@ -311,7 +311,7 @@ function parsePolicy(directives) {
     }
   }
 
-  const allowed = new Set(["limits", "waf", "rate_limit", "circuit_breaker", "proxy", "security_headers", "lua_interpreter", "server"]);
+  const allowed = new Set(["limits", "waf", "rate_limit", "circuit_breaker", "proxy", "security_headers", "server"]);
   if (directives.some((item) => !allowed.has(item.name))) fail(directives.find((item) => !allowed.has(item.name)), "unsupported http directive");
   return policy;
 }
@@ -419,9 +419,6 @@ export async function parseNginxConfig(source, { baseDir = process.cwd(), readFi
   const servers = http.children.filter((item) => item.name === "server");
   if (!servers.length || servers.some((server) => !server.children)) fail(http, "http must contain server blocks");
   const policy = parsePolicy(http.children);
-
-  const luaDirective = one(http.children, "lua_interpreter");
-  const luaInterpreter = luaDirective ? values(luaDirective, 1, "lua_interpreter expects one executable path")[0] : "/usr/bin/lua";
   const httpPorts = new Set();
   const httpsPorts = new Set();
   const hosts = new Set();
@@ -513,7 +510,6 @@ export async function parseNginxConfig(source, { baseDir = process.cwd(), readFi
     },
     routes,
     webSocketProxies,
-    luaInterpreter,
     luaFunctions,
   };
 }

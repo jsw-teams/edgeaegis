@@ -3,8 +3,7 @@
  * EdgeAegis 配置与构建 CLI
  * 命令：init | dev | start | build [platform] | doctor | bench
  */
-import { readFile, writeFile, mkdir, access } from "node:fs/promises";
-import { constants as fsConstants } from "node:fs";
+import { readFile, writeFile, mkdir, access, readdir } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createShield } from "./shield.js";
@@ -39,12 +38,17 @@ async function loadUserConfig() {
 
 async function loadHtmlErrors() {
   const pages = {};
-  for (const name of ["403", "404", "5xx"]) {
-    try {
-      pages[name] = await readFile(resolve(process.cwd(), "respond", `${name}.html`), "utf8");
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-    }
+  let entries;
+  try {
+    entries = await readdir(resolve(process.cwd(), "respond"), { withFileTypes: true });
+  } catch (error) {
+    if (error.code === "ENOENT") return pages;
+    throw error;
+  }
+  for (const entry of entries) {
+    const match = /^(4xx|5xx|[45]\d{2})\.html$/.exec(entry.name);
+    if (!entry.isFile() || !match) continue;
+    pages[match[1]] = await readFile(resolve(process.cwd(), "respond", entry.name), "utf8");
   }
   return pages;
 }
@@ -55,15 +59,40 @@ async function createConfiguredShield(config, runtime = {}) {
     const { createCrsWafFromFiles } = await import("./crs-node.js");
     wafInspector = await createCrsWafFromFiles(config.waf.crs || {});
   }
-  return createShield(config, { ...runtime, ...(wafInspector ? { wafInspector } : {}) });
+  const webSocketProxies = Array.isArray(config.webSocketProxies) ? config.webSocketProxies : [];
+  const functions = { ...(runtime.functions || {}) };
+  let effectiveConfig = config;
+  if (webSocketProxies.length) {
+    const guardName = "edgeaegis.websocket-guard";
+    functions[guardName] = (request) => {
+      const isUpgrade = request.headers.get("upgrade")?.toLowerCase() === "websocket";
+      return new Response(null, { status: isUpgrade ? 204 : 426, headers: { "cache-control": "no-store" } });
+    };
+    effectiveConfig = {
+      ...config,
+      routes: [
+        ...(config.routes || []),
+        ...webSocketProxies.map(({ host, path }) => ({
+          pattern: `${host}${path}`,
+          target: `function:${guardName}`,
+          methods: ["GET"],
+          adaptiveId: false,
+        })),
+      ],
+    };
+  }
+  return createShield(effectiveConfig, {
+    ...runtime,
+    functions,
+    ...(wafInspector ? { wafInspector } : {}),
+  });
 }
-
 function configuredFunctions(config) {
   const functions = { health: healthFn };
   for (const entry of config.luaFunctions || []) {
     if (!entry || typeof entry.name !== "string" || typeof entry.path !== "string")
       throw new TypeError("Invalid Lua function entry");
-    functions[entry.name] = createLuaFileHandler(entry.path, { luaBinary: config.luaInterpreter || "/usr/bin/lua" });
+    functions[entry.name] = createLuaFileHandler(entry.path);
   }
   return functions;
 }
@@ -198,7 +227,6 @@ async function runDoctor() {
       await readFile(resolve(process.cwd(), cfg.listen.tls.certFile));
     }
     for (const entry of cfg.luaFunctions || []) await access(entry.path);
-    if (cfg.luaFunctions?.length) await access(cfg.luaInterpreter, process.platform === "win32" ? 0 : fsConstants.X_OK);
     console.log(`配置校验: OK (已加载 ${cfg.routes?.length || 0} 条路由，WAF=${cfg.waf?.enabled !== false ? "开启" : "关闭"})`);
   } catch (err) {
     console.error("配置校验失败:", err.message);
