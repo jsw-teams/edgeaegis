@@ -141,6 +141,7 @@ async function runServer(isDev) {
           requestTimeoutMs: config.listen?.requestTimeoutMs,
           trustedProxyCidrs: config.listen?.trustedProxyCidrs || config.trustedProxyCidrs || [],
           webSocketProxies: config.webSocketProxies || [],
+          httpRedirectHosts: scheme === "http" ? (config.httpRedirectHosts || []) : [],
           ...(scheme === "https" ? { tls } : {}),
         });
         listeners.push({ scheme, ...instance });

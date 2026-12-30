@@ -193,6 +193,10 @@ export function startNodeServer(shield, options = {}) {
   const port = options.port ?? 8787;
   const trustedProxyCidrs = compileTrustedProxies(options.trustedProxyCidrs || []);
   const webSocketProxies = compileWebSocketProxies(options.webSocketProxies || []);
+  const redirectHostsInput = options.httpRedirectHosts ?? [];
+  if (!Array.isArray(redirectHostsInput) || redirectHostsInput.some((value) => typeof value !== "string" || !/^[A-Za-z0-9.-]{1,253}$/.test(value)))
+    throw new TypeError("httpRedirectHosts must contain valid host names");
+  const httpRedirectHosts = new Set(redirectHostsInput.map((value) => value.toLowerCase()));
   const tls = options.tls;
   const requestTimeoutMs = options.requestTimeoutMs ?? 15000;
   if (!Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs < 1000 || requestTimeoutMs > 1800000)
@@ -229,6 +233,16 @@ export function startNodeServer(shield, options = {}) {
       res.once("error", abortRequest);
       try {
         const reqHost = req.headers.host || `${host}:${port}`;
+        const configuredRequestHost = new URL(`http://${reqHost}`).hostname.toLowerCase();
+        const requestUrl = new URL(req.url || "/", `http://${reqHost}`);
+        if (!tls && httpRedirectHosts.has(configuredRequestHost)) {
+          res.statusCode = 308;
+          res.setHeader("location", `https://${configuredRequestHost}${requestUrl.pathname}${requestUrl.search}`);
+          res.setHeader("cache-control", "public, max-age=300");
+          res.setHeader("content-length", "0");
+          res.end();
+          return;
+        }
         const urlStr = `http://${reqHost}${req.url || "/"}`;
 
         const headers = new Headers();

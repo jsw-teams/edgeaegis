@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -49,6 +49,17 @@ function openUpgrade(port, { path = "/connect/us/warp?token=ok", key = "dGhlIHNh
   });
 }
 
+function requestHttp(port, path, host = `api.example.test:${port}`) {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ hostname: "127.0.0.1", port, path, headers: { host } }, (res) => {
+      res.resume();
+      res.once("end", () => resolve({ status: res.statusCode, headers: res.headers }));
+    });
+    req.once("error", reject);
+    req.end();
+  });
+}
+
 function createTestShield() {
   return createShield({
     publicHosts: ["api.example.test"],
@@ -88,6 +99,22 @@ test("Node ingress inspects and proxies an exact WebSocket route", async () => {
     upstreamSocket?.destroy();
     await instance.close();
     await close(upstream);
+  }
+});
+
+test("Node ingress redirects configured plaintext hosts to HTTPS and preserves the request target", async () => {
+  const instance = await startNodeServer(createTestShield(), {
+    host: "127.0.0.1",
+    port: 0,
+    httpRedirectHosts: ["api.example.test"],
+  });
+  try {
+    const response = await requestHttp(instance.port, "/connect/dquery?name=example.com&type=A");
+    assert.equal(response.status, 308);
+    assert.equal(response.headers.location, "https://api.example.test/connect/dquery?name=example.com&type=A");
+    assert.equal(response.headers["content-length"], "0");
+  } finally {
+    await instance.close();
   }
 });
 
@@ -137,6 +164,26 @@ test("Nginx-style config builds HTTP routes and loads internal functions only fr
   const dquery = config.routes.find((route) => route.pattern.endsWith("/connect/dquery"));
   assert.equal(dquery.target, "http://127.0.0.1:18081/connect/dquery");
   assert.equal(dquery.stripPrefix, true);
+
+  const redirectConfig = await parseNginxConfig(`
+    http {
+      server {
+        listen 127.0.0.1:80;
+        server_name api.example.test;
+        return 308 https://$host$request_uri;
+      }
+      server {
+        listen 127.0.0.1:443 ssl;
+        server_name api.example.test;
+        ssl_certificate cert.pem;
+        ssl_certificate_key key.pem;
+        location = /health { health_check on; }
+      }
+    }
+  `);
+  assert.deepEqual(redirectConfig.httpRedirectHosts, ["api.example.test"]);
+  assert.deepEqual(redirectConfig.listen.httpPorts, [80]);
+  assert.deepEqual(redirectConfig.listen.httpsPorts, [443]);
 
   await assert.rejects(() => parseNginxConfig(`http { server { listen 127.0.0.1:8787; server_name api.example.test; location = /bad { content_by_lua_file functions/bad.js; } } }`), /must use the \.lua extension/);
 });

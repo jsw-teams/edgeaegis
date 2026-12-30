@@ -1,5 +1,28 @@
 # EdgeAegis
 
+## Node ingress HTTPS redirects
+
+The Nginx-style `.config` parser accepts a server-level HTTPS redirect on an HTTP-only listener. Use `308` to preserve POST bodies when redirecting DoH clients:
+
+```nginx
+http {
+  server {
+    listen 80;
+    listen 8080;
+    server_name api.example.com;
+    return 308 https://$host$request_uri;
+  }
+
+  server {
+    listen 443 ssl;
+    server_name api.example.com;
+    ssl_certificate /etc/ssl/api/fullchain.pem;
+    ssl_certificate_key /etc/ssl/api/privkey.pem;
+    location = /connect/dquery { proxy_pass http://127.0.0.1:18081; }
+  }
+}
+```
+
 [简体中文](README.zh-CN.md) | **English**
 
 EdgeAegis is a zero-runtime-dependency Fetch API firewall and reverse proxy for edge workers and Node.js. Cloud adapters and Node.js share the complete SecLang/OWASP CRS engine, rule bundle, and request/response phase logic. Conservative literal prefilters skip rules only when their required input is absent; they do not select a reduced rule family.

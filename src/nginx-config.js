@@ -425,6 +425,7 @@ export async function parseNginxConfig(source, { baseDir = process.cwd(), readFi
   const routes = [];
   const webSocketProxies = [];
   const luaFunctions = [];
+  const httpRedirectHosts = new Set();
   const listenHosts = new Set();
   let tls;
   let requestTimeoutMs;
@@ -458,6 +459,15 @@ export async function parseNginxConfig(source, { baseDir = process.cwd(), readFi
       tls = { certFile, keyFile, minVersion };
     } else if (certDirective || keyDirective || protocolDirective) fail(server, "TLS directives need a listen ... ssl directive");
 
+    const returnDirective = one(server.children, "return");
+    if (returnDirective) {
+      const [status, destination] = values(returnDirective, 2, "return expects a redirect status and https://$host$request_uri");
+      if (serverHasTls) fail(returnDirective, "HTTPS redirects must be defined in an HTTP-only server");
+      if (!["301", "308"].includes(status) || destination !== "https://$host$request_uri")
+        fail(returnDirective, "return supports only 301 or 308 to https://$host$request_uri");
+      for (const item of names.args) httpRedirectHosts.add(item.value.toLowerCase());
+    }
+
     const timeout = one(server.children, "request_timeout");
     if (timeout) {
       const value = parseDuration(values(timeout, 1, "request_timeout expects one duration")[0], timeout);
@@ -490,7 +500,7 @@ export async function parseNginxConfig(source, { baseDir = process.cwd(), readFi
         if (result.webSocketProxy) webSocketProxies.push(result.webSocketProxy);
       }
     }
-    const allowedServerDirectives = new Set(["server_name", "listen", "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "request_timeout", "trusted_proxy_cidrs_file", "proxy_set_header", "proxy_remove_request_header", "proxy_preserve_host", "location"]);
+    const allowedServerDirectives = new Set(["server_name", "listen", "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "request_timeout", "trusted_proxy_cidrs_file", "proxy_set_header", "proxy_remove_request_header", "proxy_preserve_host", "location", "return"]);
     if (server.children.some((item) => !allowedServerDirectives.has(item.name))) fail(server, "unsupported server directive");
   }
   if (listenHosts.size !== 1) throw new SyntaxError("all listen directives must use one address");
@@ -511,5 +521,6 @@ export async function parseNginxConfig(source, { baseDir = process.cwd(), readFi
     routes,
     webSocketProxies,
     luaFunctions,
+    httpRedirectHosts: [...httpRedirectHosts],
   };
 }

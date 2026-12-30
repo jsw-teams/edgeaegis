@@ -1,5 +1,28 @@
 # EdgeAegis
 
+## Node 入口 HTTPS 跳转
+
+Nginx 风格 `.config` 支持在仅监听 HTTP 的 `server` 块中配置 HTTPS 跳转。DoH 客户端可能通过 POST 上传请求，因此使用 `308` 保留方法与请求体：
+
+```nginx
+http {
+  server {
+    listen 80;
+    listen 8080;
+    server_name api.example.com;
+    return 308 https://$host$request_uri;
+  }
+
+  server {
+    listen 443 ssl;
+    server_name api.example.com;
+    ssl_certificate /etc/ssl/api/fullchain.pem;
+    ssl_certificate_key /etc/ssl/api/privkey.pem;
+    location = /connect/dquery { proxy_pass http://127.0.0.1:18081; }
+  }
+}
+```
+
 **简体中文** | [English](README.md)
 
 EdgeAegis 是零运行时第三方依赖的跨平台 Fetch API 应用防火墙与反向代理。云平台适配器与 Node.js 共用完整 SecLang / OWASP CRS 引擎、规则包及请求/响应阶段逻辑。保守字面量预筛只会在规则所需输入不存在时跳过规则，不会缩减规则家族。
